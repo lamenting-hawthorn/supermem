@@ -34,6 +34,7 @@ from typing import Any, Mapping
 from supermem.config import (
     DEFAULT_FASTEMBED_MODEL,
     SUPERMEM_EMBEDDING_BASE_URL,
+    embedding_base_url_from_env,
     embedding_model_from_env,
     embedding_provider_from_env,
     vector_backend_from_env,
@@ -240,7 +241,11 @@ def get_embedder(
         model = embedding_model_from_env()
 
     if provider == "local-endpoint":
-        fn = LocalEndpointEmbeddingFunction(SUPERMEM_EMBEDDING_BASE_URL, model)
+        # Read live like provider/model — the module-level constant froze at
+        # config import, so env set after startup (tests, bench adapters)
+        # silently pointed at the localhost default and got ECONNREFUSED.
+        base_url = embedding_base_url_from_env() or SUPERMEM_EMBEDDING_BASE_URL
+        fn = LocalEndpointEmbeddingFunction(base_url, model)
         # dim intentionally omitted until the first real response.
         return {"provider": "local-endpoint", "model": model}, fn
 
