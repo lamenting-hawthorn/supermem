@@ -293,3 +293,106 @@ def test_worker_api_version_tracks_package_version() -> None:
     import supermem
 
     assert worker_app.app.version == supermem.__version__
+
+
+# ── Import-cycle and layering enforcement ────────────────────────────────────
+
+
+def _supermem_modules() -> dict[str, Path]:
+    root = REPO_ROOT / "supermem"
+    modules: dict[str, Path] = {}
+    for path in root.rglob("*.py"):
+        rel = path.relative_to(REPO_ROOT).with_suffix("")
+        parts = list(rel.parts)
+        if parts[-1] == "__init__":
+            parts.pop()
+        modules[".".join(parts)] = path
+    return modules
+
+
+def _module_level_imports(path: Path, module: str) -> set[str]:
+    """Module-level imports only — function-level lazy imports are a
+    deliberate cycle-breaking technique (e.g. the tier-4 sentinel), not
+    import-time coupling."""
+    tree = ast.parse(path.read_text(), filename=str(path))
+    out: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            out.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                pkg = module.split(".")[:-1]
+                keep = len(pkg) - (node.level - 1)
+                base = ".".join(pkg[:keep])
+                out.add(f"{base}.{node.module}" if node.module else base)
+            elif node.module:
+                out.add(node.module)
+    return out
+
+
+def test_supermem_has_no_module_level_import_cycles() -> None:
+    modules = _supermem_modules()
+    graph: dict[str, set[str]] = {}
+    for name, path in modules.items():
+        deps: set[str] = set()
+        for imp in _module_level_imports(path, name):
+            for candidate in (imp, imp.rsplit(".", 1)[0] if "." in imp else imp):
+                if candidate in modules and candidate != name:
+                    deps.add(candidate)
+                    break
+        graph[name] = deps
+
+    index: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: dict[str, bool] = {}
+    stack: list[str] = []
+    counter = [0]
+    cycles: list[list[str]] = []
+
+    def strongconnect(v: str) -> None:
+        index[v] = lowlink[v] = counter[0]
+        counter[0] += 1
+        stack.append(v)
+        on_stack[v] = True
+        for w in graph.get(v, ()):
+            if w not in index:
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif on_stack.get(w):
+                lowlink[v] = min(lowlink[v], index[w])
+        if lowlink[v] == index[v]:
+            scc: list[str] = []
+            while True:
+                w = stack.pop()
+                on_stack[w] = False
+                scc.append(w)
+                if w == v:
+                    break
+            if len(scc) > 1:
+                cycles.append(sorted(scc))
+
+    for v in list(graph):
+        if v not in index:
+            strongconnect(v)
+
+    assert cycles == []
+
+
+def test_supermem_does_not_depend_outward_at_module_level() -> None:
+    """supermem/ is the core layer: it must not import the transports,
+    the legacy agent boundary, the benchmark harness, or the connector
+    plugins at module level."""
+    forbidden = (
+        "agent",
+        "mcp_server",
+        "worker",
+        "benchmarks",
+        "memory_connectors",
+        "chat_cli",
+    )
+    offenders: list[str] = []
+    for name, path in _supermem_modules().items():
+        for imp in _module_level_imports(path, name):
+            if any(imp == fb or imp.startswith(f"{fb}.") for fb in forbidden):
+                offenders.append(f"{name} imports {imp}")
+    assert offenders == []

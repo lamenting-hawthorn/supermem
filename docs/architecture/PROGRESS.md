@@ -85,3 +85,9 @@ Local static inspection plus local unit/integration tests. No external service, 
 - Deleted the vestigial nested pyprojects and verified `uv lock --check`/`uv sync --frozen --dry-run` unaffected. Corrected CLAUDE.md's false workspace documentation.
 - Architecture tests pin version single-sourcing, nested-file deletion, and worker/package version agreement.
 - Targeted verification: architecture suite passes; black, ruff, and mypy passed. Final full-suite verification: 529 passed, 7 skipped; the only warnings are the pre-existing Pydantic/FastAPI deprecations.
+### Round 10 — enforce acyclic, inward-layered core imports
+
+- Probed the full tree first: zero module-level import cycles inside `supermem/` and zero module-level outward imports into agent/mcp_server/worker/benchmarks/memory_connectors/chat_cli — both rules enforceable without migration. The only outward imports are the deliberate function-level lazy imports of the tier-4 sentinel (pending D2).
+- Codified two permanent architecture tests: Tarjan SCC cycle detection over the in-package module-level import graph, and an outward-layer import ban. Detector validated against synthetic cyclic/acyclic graphs.
+- Pure enforcement round: no production code changed; the red phase is the scan's failure mode for future violations rather than a current breakage. Cycle detection validated against a synthetic cyclic graph.
+- Final full-suite verification: 531 passed, 7 skipped; the only warnings are the pre-existing Pydantic/FastAPI deprecations; black, ruff, and mypy passed.

@@ -16,7 +16,7 @@ end with migrated callers, deleted superseded code where safe, verification, and
 | A5 | Add narrow database-owned methods needed by vault indexing/benchmarks and migrate `_ensure_init` external callers. | Removes private interface leakage. | ready |
 | A6 | Route hook retrieval/writes through database-owned lifecycle-aware operations or delete the hooks if they are unsupported. | Hooks currently bypass active/retracted/expired filtering and duplicate schema logic. | ready |
 | A7 | Centralize MCP transport and reranker environment access in `supermem.config`. | Completed in round 6 (ADR-0007) for the whole supermem package plus MCP transport; scan enforced with documented exceptions. | done |
-| A8 | Add enforceable architecture checks for import cycles, forbidden private database access outside storage, and direct environment access outside approved modules. | Prevents reintroduction of eliminated entropy. | ready |
+| A8 | Add enforceable architecture checks for import cycles, forbidden private database access outside storage, and direct environment access outside approved modules. | Completed across rounds 3–10: private `_conn`/`_ensure_init` scans (rounds 3/5), env centralization scan (round 6), cycle + layering scans (round 10, ADR-0011). | done |
 | A9 | Reconcile `compare_runner` case loading with the frozen bm0-local dataset (`id` vs `query_id` drift) or regenerate the dataset. | Benchmark harness is currently broken independently of production code; discovered in round 5. | ready |
 | A10 | Resolve 73 pre-existing ruff violations in `memory_connectors/` and add the package to CI lint coverage. | Lint enforcement gap lets dead imports and drift accumulate; worker/benchmarks added to CI in round 8, connectors still excluded. | ready |
 
