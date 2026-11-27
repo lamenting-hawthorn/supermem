@@ -82,6 +82,14 @@ class BenchmarkCase:
 
     @classmethod
     def from_json(cls, raw: dict) -> "BenchmarkCase":
+        missing = [key for key in ("query_id", "query") if key not in raw]
+        if missing:
+            raise ValueError(
+                "benchmark case is missing required comparative-schema "
+                f"keys {missing}; bm0-local uses the frozen-oracle schema "
+                "(id/scenario/query) consumed by benchmarks/runner.py, not "
+                "this harness"
+            )
         exp_raw = raw.get("expected", {})
         expected = ExpectedOutcome(
             case_type=exp_raw.get("case_type", "exact_positive"),

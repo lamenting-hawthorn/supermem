@@ -52,7 +52,7 @@ Local static inspection plus local unit/integration tests. No external service, 
 - Added a failing architecture test rejecting external `_ensure_init` access (six offenders: two in `VaultIndexer`, four in the benchmark FTS adapter) and failing unit tests for five missing storage-owned methods.
 - Added `list_entity_metadata`/`delete_entity` (entity CRUD complements), `expire_observation` and `set_observed_at_for_source` (lifecycle/temporal administration alongside the existing validity-window method), and `find_active_observation_by_content` (management-style status-active substring lookup) to `DatabaseManager`.
 - Migrated all six callers. The benchmark's temporal re-query needed no new API: ids are pre-filtered through the retrieval active clause, so public `get_observations` is behavior-identical — verified by direct smoke exercise of every mutated adapter path (stamping, bounded retrieval, expire/retract/archive mutations) against the real bm0-local sources.
-- Independent review found the benchmark compare-runner cannot load bm0-local (`id` vs `query_id` dataset drift) — pre-existing, unrelated to this round, recorded in the task pool. Verified the adapter paths directly instead.
+- Independent review found the benchmark compare-runner could not load bm0-local — initially recorded as dataset drift, but corrected in round 11: bm0-local belongs to the frozen-oracle harness `benchmarks/runner.py` (`id`/`scenario`/`query` + expected-results.json) and was never a compare-runner input. The failure was an operator error (wrong harness/dataset pairing), not a repo bug. Verified the adapter paths directly instead.
 - Targeted verification: 82 passed across database/vault/architecture surfaces; black, ruff, and mypy passed. Final full-suite verification: 516 passed, 7 skipped; the only warnings are the pre-existing Pydantic/FastAPI deprecations.
 ### Round 6 — centralize environment ownership in supermem.config
 
@@ -91,3 +91,13 @@ Local static inspection plus local unit/integration tests. No external service, 
 - Codified two permanent architecture tests: Tarjan SCC cycle detection over the in-package module-level import graph, and an outward-layer import ban. Detector validated against synthetic cyclic/acyclic graphs.
 - Pure enforcement round: no production code changed; the red phase is the scan's failure mode for future violations rather than a current breakage. Cycle detection validated against a synthetic cyclic graph.
 - Final full-suite verification: 531 passed, 7 skipped; the only warnings are the pre-existing Pydantic/FastAPI deprecations; black, ruff, and mypy passed.
+### Round 11 — correct the benchmark-harness record; fail-fast schema validation
+
+- Re-investigated the round-5 "dataset drift": **the diagnosis was wrong**. The repository carries two parallel benchmark harnesses, each self-consistent:
+  - `benchmarks/runner.py` — frozen BM-0 acceptance oracle; dataset bm0-local uses `id`/`scenario`/`query` rows plus a separate expected-results.json oracle.
+  - `benchmarks/compare_runner.py` — comparative harness; datasets competitive-local/paraphrase-local use `query_id` rows with inline `expected` blocks.
+  The round-5 failure came from invoking compare_runner against a runner.py-schema dataset — an operator error, not a repository bug. The round-5 record and task-pool entry A9 are corrected accordingly.
+- The genuine architectural entropy is the parallel-harness duplication itself (two case schemas, two loaders, two runner entry points); consolidation is a product decision recorded under D4-adjacent pending items, not something to force unilaterally.
+- Added fail-fast schema validation to `BenchmarkCase.from_json`: rows missing `query_id`/`query` now raise a ValueError naming the schema mismatch and the correct harness, instead of a bare KeyError that misdiagnoses operator error as a harness bug.
+- Targeted verification: 14 passed (new schema tests + scoring + bm0-runner); end-to-end invocation against bm0-local now surfaces the actionable error.
+- Final full-suite verification: 534 passed, 7 skipped; only pre-existing Pydantic/FastAPI deprecation warnings; black, ruff (CI scope), and mypy (CI flags) pass.
