@@ -395,3 +395,19 @@ def test_vault_indexer_does_not_use_dynamic_attribute_lookup() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     source = (repo_root / "supermem/indexer/vault.py").read_text()
     assert "getattr(" not in source
+
+
+def test_embedding_api_key_from_env_is_canonical_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from supermem.config import embedding_api_key_from_env
+
+    monkeypatch.delenv("SUPERMEM_EMBEDDING_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert embedding_api_key_from_env() == "local-not-required"
+
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    assert embedding_api_key_from_env() == "openai-key"
+
+    monkeypatch.setenv("SUPERMEM_EMBEDDING_API_KEY", "supermem-key")
+    assert embedding_api_key_from_env() == "supermem-key"

@@ -148,3 +148,52 @@ def test_database_ensure_init_is_not_accessed_outside_storage_owner() -> None:
             offenders.append(f"{path.relative_to(REPO_ROOT)}:{line}")
 
     assert offenders == []
+
+
+def _direct_environment_accesses(path: Path) -> list[int]:
+    tree = ast.parse(path.read_text(), filename=str(path))
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if (
+                node.func.attr == "getenv"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "os"
+            ):
+                lines.append(node.lineno)
+        elif isinstance(node, ast.Attribute) and node.attr == "environ":
+            if isinstance(node.value, ast.Name) and node.value.id == "os":
+                lines.append(node.lineno)
+    return lines
+
+
+def test_environment_access_is_centralized_in_config() -> None:
+    """Application configuration is owned by supermem/config.py.
+
+    Documented exceptions: build-tooling env detection, the legacy agent
+    boundary (pending D2) including its process plumbing, and the connector
+    plugin-local default pending connector config design.
+    """
+    allowed = {
+        "supermem/config.py",
+        "mcp_server/scripts/setup_scripts_and_json.py",
+        "agent/settings.py",
+        "agent/engine.py",
+        "memory_connectors/chatgpt_history/embedding_connector.py",
+    }
+    offenders: list[str] = []
+    roots = ["agent", "mcp_server", "memory_connectors", "supermem", "worker"]
+    production_files = [
+        path for root in roots for path in (REPO_ROOT / root).rglob("*.py")
+    ]
+    production_files.extend(
+        path for name in ("chat_cli.py",) if (path := REPO_ROOT / name).exists()
+    )
+    for path in production_files:
+        relative = str(path.relative_to(REPO_ROOT))
+        if relative in allowed:
+            continue
+        for line in _direct_environment_accesses(path):
+            offenders.append(f"{relative}:{line}")
+
+    assert offenders == []

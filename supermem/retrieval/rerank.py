@@ -19,23 +19,21 @@ Apache 2.0 — original implementation.
 from __future__ import annotations
 
 import asyncio
-import os
 from collections.abc import Callable, Sequence
 from typing import Any
 
+import supermem.config as _config
 from supermem.logging import get_logger
 
 log = get_logger(__name__)
 
-SUPERMEM_RERANK_MODEL: str = os.getenv(
-    "SUPERMEM_RERANK_MODEL", "Xenova/ms-marco-MiniLM-L-6-v2"
-)
+SUPERMEM_RERANK_MODEL: str = _config.SUPERMEM_RERANK_MODEL
 """Cross-encoder model name used by the singleton reranker."""
 
-RERANKER_ENABLED: bool = os.getenv("SUPERMEM_RERANKER", "false").strip().lower() in (
-    "1",
-    "true",
-)
+# Mutable module attribute copied from the config owner at import time:
+# tests and benchmark harnesses feature-flag the reranker by patching this
+# attribute, so it must not be re-read at call time.
+RERANKER_ENABLED: bool = _config.SUPERMEM_RERANKER
 """Master switch for the reranker stage in hybrid retrieval. Default OFF."""
 
 RERANK_CAP: int = 50

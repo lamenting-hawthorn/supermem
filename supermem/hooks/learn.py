@@ -13,14 +13,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sqlite3
 import sys
-from pathlib import Path
+from supermem.config import SUPERMEM_DB_PATH
 
-_DB_PATH = Path(
-    os.getenv("SUPERMEM_DB_PATH", str(Path.home() / ".supermem" / "supermem.db"))
-)
+_DB_PATH = SUPERMEM_DB_PATH
 _MIN_CONTENT_LEN = 50
 _MAX_CONTENT_LEN = 2000
 

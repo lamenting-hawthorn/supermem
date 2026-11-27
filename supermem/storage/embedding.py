@@ -21,13 +21,13 @@ Embedding-provider semantics:
 from __future__ import annotations
 
 import json
-import os
 import time
 from typing import Any, Mapping
 
 from supermem.config import (
     DEFAULT_FASTEMBED_MODEL,
     SUPERMEM_EMBEDDING_BASE_URL,
+    embedding_api_key_from_env,
     embedding_base_url_from_env,
     embedding_model_from_env,
     embedding_provider_from_env,
@@ -132,11 +132,7 @@ class LocalEndpointEmbeddingFunction:
             # per request is the robust default for intermittent endpoints.
             self._client = OpenAI(
                 base_url=self._base_url,
-                api_key=(
-                    os.getenv("SUPERMEM_EMBEDDING_API_KEY")
-                    or os.getenv("OPENAI_API_KEY")
-                    or "local-not-required"
-                ),
+                api_key=embedding_api_key_from_env(),
                 http_client=httpx.Client(
                     limits=httpx.Limits(max_keepalive_connections=0)
                 ),

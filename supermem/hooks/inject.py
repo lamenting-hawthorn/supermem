@@ -11,15 +11,12 @@ Exit codes: always 0. On any error, outputs {"continue": true} silently.
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
 import sys
-from pathlib import Path
+from supermem.config import SUPERMEM_DB_PATH
 
-_DB_PATH = Path(
-    os.getenv("SUPERMEM_DB_PATH", str(Path.home() / ".supermem" / "supermem.db"))
-)
+_DB_PATH = SUPERMEM_DB_PATH
 _MAX_RESULTS = 5
 _MAX_SNIPPET = 400
 _MIN_QUERY_LEN = 3

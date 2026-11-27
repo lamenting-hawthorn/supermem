@@ -54,3 +54,11 @@ Local static inspection plus local unit/integration tests. No external service, 
 - Migrated all six callers. The benchmark's temporal re-query needed no new API: ids are pre-filtered through the retrieval active clause, so public `get_observations` is behavior-identical — verified by direct smoke exercise of every mutated adapter path (stamping, bounded retrieval, expire/retract/archive mutations) against the real bm0-local sources.
 - Independent review found the benchmark compare-runner cannot load bm0-local (`id` vs `query_id` dataset drift) — pre-existing, unrelated to this round, recorded in the task pool. Verified the adapter paths directly instead.
 - Targeted verification: 82 passed across database/vault/architecture surfaces; black, ruff, and mypy passed. Final full-suite verification: 516 passed, 7 skipped; the only warnings are the pre-existing Pydantic/FastAPI deprecations.
+### Round 6 — centralize environment ownership in supermem.config
+
+- Added a failing architecture scan rejecting direct `os.getenv`/`os.environ` access outside `supermem/config.py` (seven production offenders) and a failing behavior test for the documented embedding credential chain.
+- Added import-time constants (`SUPERMEM_LOG_LEVEL`, `SUPERMEM_LOG_FORMAT`, `SUPERMEM_RERANKER`, `SUPERMEM_RERANK_MODEL`) and live helpers (`embedding_api_key_from_env`, `mcp_transport/host/path/port_from_env`) to config, preserving exact resolution timing site by site.
+- Migrated hooks (deleting their duplicated `SUPERMEM_DB_PATH` parse), logging, rerank, embedding client construction, and both MCP transport read sites. `rerank.py` keeps mutable module attributes initialized from config because harnesses patch them.
+- Documented five explicit scan exceptions: the config owner, legacy agent boundary settings and process plumbing (D2), build tooling, and one connector plugin-local default.
+- Independent review verified no circular import (config imports nothing from supermem), exact timing preservation, and that the untested hook modules still import cleanly.
+- Targeted verification: 184 passed, 4 skipped across MCP/rerank/vector/architecture/security surfaces; black, ruff, and mypy passed. Final full-suite verification: 518 passed, 7 skipped; the only warnings are the pre-existing Pydantic/FastAPI deprecations.

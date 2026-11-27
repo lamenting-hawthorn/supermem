@@ -55,6 +55,10 @@ from supermem.config import (  # noqa: E402
     SUPERMEM_MIN_RESULTS,
     SUPERMEM_RATE_LIMIT,
     SUPERMEM_VAULT_PATH,
+    mcp_host_from_env,
+    mcp_path_from_env,
+    mcp_port_from_env,
+    mcp_transport_from_env,
 )  # noqa: E402
 from supermem.logging import get_logger, bind_request_id  # noqa: E402
 
@@ -111,7 +115,7 @@ def _read_filters() -> str:
 
 
 def _transport_is_stdio() -> bool:
-    return os.getenv("MCP_TRANSPORT", "stdio").strip().lower() == "stdio"
+    return mcp_transport_from_env() == "stdio"
 
 
 _TRUSTED_LOCAL_STDIO = object()
@@ -860,15 +864,15 @@ def _format_obs_reply(obs_list: list[dict], tier: int) -> str:
 
 async def _main() -> None:
     """Run one supported FastMCP transport inside its own async lifecycle."""
-    transport = os.getenv("MCP_TRANSPORT", "stdio").strip().lower()
+    transport = mcp_transport_from_env()
     if transport == "http":
         if not SUPERMEM_API_KEY:
             raise ValueError(
                 "SUPERMEM_API_KEY is required for the primary MCP HTTP transport."
             )
-        host = _validated_loopback_host(os.getenv("MCP_HOST"))
-        path = os.getenv("MCP_PATH", "/mcp/")
-        port_str = os.getenv("MCP_PORT", "")
+        host = _validated_loopback_host(mcp_host_from_env())
+        path = mcp_path_from_env()
+        port_str = mcp_port_from_env()
         if not port_str or port_str == "0":
             port = _ephemeral_loopback_port(host)
         else:

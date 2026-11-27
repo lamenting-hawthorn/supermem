@@ -125,6 +125,25 @@ SUPERMEM_EMBEDDING_BASE_URL: str = (
 # Optional API key for the local-endpoint provider (OpenRouter, hosted NIM,
 # etc.). Falls back to OPENAI_API_KEY at call time when unset.
 SUPERMEM_EMBEDDING_API_KEY: str = os.getenv("SUPERMEM_EMBEDDING_API_KEY") or ""
+
+
+def embedding_api_key_from_env() -> str:
+    """Canonical live resolution of the embedding-endpoint credential.
+
+    ``SUPERMEM_EMBEDDING_API_KEY`` wins, then the conventional
+    ``OPENAI_API_KEY`` for OpenAI-compatible hosted endpoints, then the
+    sentinel ``"local-not-required"`` for unauthenticated local endpoints.
+    Resolution is deliberately live (not the import-time constant above):
+    embedding clients are constructed lazily and tests/harnesses set the
+    environment after import.
+    """
+    return (
+        os.getenv("SUPERMEM_EMBEDDING_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or "local-not-required"
+    )
+
+
 # Asymmetric-retrieval providers (NVIDIA NIM, Voyage) require an
 # input_type="query"|"passage" hint for full retrieval accuracy — the model
 # applies a different encoding path per side. Set SUPERMEM_EMBEDDING_INPUT_TYPE=1
@@ -236,3 +255,43 @@ SUPERMEM_TIER4_PERSIST: bool = os.getenv("SUPERMEM_TIER4_PERSIST", "false").lowe
     "true",
     "yes",
 )
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+# Consumed once by supermem/logging.py at import time, matching its previous
+# inline reads exactly.
+
+SUPERMEM_LOG_LEVEL: str = os.getenv("SUPERMEM_LOG_LEVEL", "INFO").upper()
+SUPERMEM_LOG_FORMAT: str = os.getenv("SUPERMEM_LOG_FORMAT", "json").lower()
+
+# ── Reranker ──────────────────────────────────────────────────────────────────
+# supermem/retrieval/rerank.py copies these into its own mutable module
+# attributes at import time; tests and benchmark harnesses patch those
+# attributes, so the values must not be re-read from config at call time.
+
+SUPERMEM_RERANK_MODEL: str = os.getenv(
+    "SUPERMEM_RERANK_MODEL", "Xenova/ms-marco-MiniLM-L-6-v2"
+)
+SUPERMEM_RERANKER: bool = os.getenv("SUPERMEM_RERANKER", "false").strip().lower() in (
+    "1",
+    "true",
+)
+
+# ── MCP transport ─────────────────────────────────────────────────────────────
+# Live helpers: the MCP entry point resolves transport settings when main()
+# runs, not at import time.
+
+
+def mcp_transport_from_env() -> str:
+    return os.getenv("MCP_TRANSPORT", "stdio").strip().lower()
+
+
+def mcp_host_from_env() -> str | None:
+    return os.getenv("MCP_HOST")
+
+
+def mcp_path_from_env() -> str:
+    return os.getenv("MCP_PATH", "/mcp/")
+
+
+def mcp_port_from_env() -> str:
+    return os.getenv("MCP_PORT", "")
