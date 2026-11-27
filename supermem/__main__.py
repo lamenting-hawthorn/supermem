@@ -152,32 +152,32 @@ def cmd_restore(args: argparse.Namespace) -> None:
 
 def cmd_connect(args: argparse.Namespace) -> None:
     """Run a memory connector to import data into the vault."""
+    from memory_connectors.registry import available_connectors, load_connector_class
+
+    if getattr(args, "list", False):
+        print("Available connectors:", flush=True)
+        for name in available_connectors():
+            print(f"  {name}", flush=True)
+        return
+
     connector_type = args.connector
     source = args.source
     max_items = args.max_items
     token = args.token
 
-    # Dynamic import of connector
-    connector_map = {
-        "chatgpt": "memory_connectors.chatgpt_history.connector.ChatGPTHistoryConnector",
-        "notion": "memory_connectors.notion.connector.NotionConnector",
-        "nuclino": "memory_connectors.nuclino.connector.NuclinoConnector",
-        "github": "memory_connectors.github_live.connector.GitHubLiveConnector",
-        "google-docs": "memory_connectors.google_docs_live.connector.GoogleDocsLiveConnector",
-    }
-
-    fqcn = connector_map.get(connector_type)
-    if not fqcn:
-        print(f"Error: unknown connector '{connector_type}'.", file=sys.stderr)
-        print(f"Available: {', '.join(connector_map)}", file=sys.stderr)
+    if not connector_type or not source:
+        print(
+            "Error: connector and source are required unless --list is passed.",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
-    module_path, cls_name = fqcn.rsplit(".", 1)
     try:
-        import importlib
-
-        module = importlib.import_module(module_path)
-        cls = getattr(module, cls_name)
+        cls = load_connector_class(connector_type)
+    except KeyError:
+        print(f"Error: unknown connector '{connector_type}'.", file=sys.stderr)
+        print(f"Available: {', '.join(available_connectors())}", file=sys.stderr)
+        sys.exit(1)
     except (ImportError, AttributeError) as exc:
         print(f"Error loading connector '{connector_type}': {exc}", file=sys.stderr)
         sys.exit(1)
@@ -188,8 +188,9 @@ def cmd_connect(args: argparse.Namespace) -> None:
     if token:
         kwargs["token"] = token
 
-    connector = cls(output_path=str(SUPERMEM_VAULT_PATH), **kwargs)
-    print(f"Running {connector_type} connector → {SUPERMEM_VAULT_PATH}", flush=True)
+    output_path = Path(getattr(args, "output", None) or SUPERMEM_VAULT_PATH)
+    connector = cls(output_path=str(output_path), **kwargs)
+    print(f"Running {connector_type} connector → {output_path}", flush=True)
     connector.connect(source_path=source, max_items=max_items)
     print("Import complete.", flush=True)
 
@@ -223,9 +224,22 @@ def main() -> None:
     # connect
     p_connect = sub.add_parser("connect", help="Import data via a memory connector")
     p_connect.add_argument(
-        "connector", help="Connector type: chatgpt|notion|nuclino|github|google-docs"
+        "connector",
+        nargs="?",
+        help="Connector type: chatgpt|chatgpt-ai|notion|nuclino|github|google-docs",
     )
-    p_connect.add_argument("source", help="Source path, repo name, or folder ID")
+    p_connect.add_argument(
+        "source", nargs="?", help="Source path, repo name, or folder ID"
+    )
+    p_connect.add_argument(
+        "--output",
+        "-o",
+        default=None,
+        help="Output vault path (default: SUPERMEM_VAULT_PATH)",
+    )
+    p_connect.add_argument(
+        "--list", "-l", action="store_true", help="List available connectors"
+    )
     p_connect.add_argument(
         "--max-items", "-n", type=int, default=None, help="Limit items to import"
     )

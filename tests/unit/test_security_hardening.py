@@ -584,84 +584,18 @@ async def test_stdio_empty_retrieval_does_not_construct_an_agent(
     )
 
 
-def test_legacy_http_wrapper_is_explicitly_disabled() -> None:
-    import mcp_server.http_server as legacy_wrapper
+def test_legacy_mcp_transport_wrappers_are_deleted() -> None:
+    import importlib
 
-    response = TestClient(legacy_wrapper.create_app()).post(
-        "/tools/use_memory_agent", json={"question": "hostile"}
-    )
-
-    assert response.status_code == 410
-    assert response.json()["detail"]["code"] == "legacy_transport_disabled"
-    assert not hasattr(legacy_wrapper, "use_memory_agent")
-
-
-def test_standalone_http_adapter_cannot_reach_agent() -> None:
-    import mcp_server.mcp_http_server as legacy_http
-
-    response = TestClient(legacy_http.create_app()).post("/mcp", json=_tool_call())
-
-    assert response.status_code == 200
-    assert response.json()["error"]["code"] == -32004
-    assert not hasattr(legacy_http, "run_memory_agent")
-    assert not hasattr(legacy_http, "Agent")
-
-
-def test_standalone_sse_adapter_cannot_reach_agent() -> None:
-    import mcp_server.mcp_sse_server as legacy_sse
-
-    response = TestClient(legacy_sse.create_app()).post("/message", json=_tool_call())
-
-    assert response.status_code == 200
-    assert response.json()["error"]["code"] == -32004
-    assert not hasattr(legacy_sse, "run_memory_agent")
-    assert not hasattr(legacy_sse, "Agent")
-
-
-@pytest.mark.parametrize(
-    ("module_name", "path"),
-    [
-        ("mcp_server.mcp_http_server", "/mcp"),
-        ("mcp_server.mcp_sse_server", "/message"),
-    ],
-)
-def test_retired_json_adapters_disable_without_parsing_request_body(
-    module_name: str, path: str
-) -> None:
-    module = __import__(module_name, fromlist=["create_app"])
-
-    with patch(
-        "starlette.requests.Request.json",
-        side_effect=AssertionError("retired transport must not parse request body"),
-    ) as parse_body:
-        response = TestClient(module.create_app()).post(
-            path,
-            content=b"{malformed-json",
-            headers={"Content-Type": "application/json"},
-        )
-
-    assert response.status_code == 200
-    assert response.json()["id"] is None
-    assert response.json()["error"]["code"] == -32004
-    parse_body.assert_not_called()
-
-
-def test_legacy_http_wrapper_disables_without_parsing_request_body() -> None:
-    import mcp_server.http_server as legacy_wrapper
-
-    with patch(
-        "starlette.requests.Request.json",
-        side_effect=AssertionError("retired transport must not parse request body"),
-    ) as parse_body:
-        response = TestClient(legacy_wrapper.create_app()).post(
-            "/tools/use_memory_agent",
-            content=b"{malformed-json",
-            headers={"Content-Type": "application/json"},
-        )
-
-    assert response.status_code == 410
-    assert response.json()["detail"]["code"] == "legacy_transport_disabled"
-    parse_body.assert_not_called()
+    repo_root = Path(__file__).resolve().parents[2]
+    for module_name in (
+        "mcp_server.http_server",
+        "mcp_server.mcp_http_server",
+        "mcp_server.mcp_sse_server",
+    ):
+        assert not (repo_root / f"{module_name.replace('.', '/')}.py").exists()
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(module_name)
 
 
 def test_retracted_and_deleted_bm0_sources_cannot_reach_agent_routes(

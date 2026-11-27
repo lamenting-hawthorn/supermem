@@ -59,13 +59,15 @@ CI runs pytest + black formatting checks (`.github/workflows/ci.yml`).
 ### Repository Layout
 
 One Python package (`supermem`, built from the root `pyproject.toml`) whose
-wheel bundles all top-level modules. There is no uv workspace — the nested
-`pyproject.toml` files that once implied one were removed as vestigial; treat
-the root file as the only packaging truth.
+wheel bundles `supermem`, `mcp_server`, `memory_connectors`, and `worker`.
+There is no uv workspace — the nested `pyproject.toml` files that once implied
+one were removed as vestigial; treat the root file as the only packaging truth.
+`agent/` remains in the source tree only for retained security/executor tests
+and is intentionally excluded from the shipped wheel.
 
 | Module | Path | Purpose |
 |--------|------|---------|
-| `agent` | `agent/` | Disabled raw-vault Agent compatibility shell and restricted local executor |
+| `agent` | `agent/` | Source-only disabled raw-vault Agent compatibility shell and restricted local executor; not shipped in the wheel |
 | `mcp_server` | `mcp_server/` | FastMCP wrapper exposing lifecycle-aware memory tools over stdio + HTTP |
 | `supermem` | `supermem/` | v2 layer — hybrid retrieval, graph/vector/SQLite storage, session tracking, Worker HTTP API |
 | `memory_connectors` | `memory_connectors/` | Plugin system for importing data (ChatGPT, Notion, Nuclino, GitHub, Google Docs) |
@@ -84,7 +86,7 @@ mcp_server/server.py — FastMCP, exposes lifecycle-aware retrieval tools
 supermem/ — HybridRetriever (FTS5 ∥ vector RRF fusion + graph expansion, tiers 1–3)
   ├── supermem/storage/database.py  — SQLite via aiosqlite
   ├── supermem/storage/graph.py     — Kuzu graph DB
-  ├── supermem/storage/vector.py    — vector backends (sqlite-vec default, Chroma optional extra)
+  ├── supermem/storage/vector.py    — vector backends (sqlite-vec default, deprecated Chroma compatibility extra)
   └── supermem/indexer/vault.py     — walks vault, populates stores
 
 Tier 4 raw-vault Agent navigation is unavailable until it can enforce source
@@ -103,8 +105,13 @@ supermem serve --worker      # MCP server + Worker HTTP API on :37777
 supermem chat                # Interactive terminal REPL
 supermem backup              # Archive vault + SQLite → timestamped .tar.gz
 supermem restore <file>      # Restore from archive
+supermem connect --list      # List connectors from the shared registry
 supermem connect chatgpt ~/Downloads/export.zip
+supermem connect chatgpt ~/Downloads/export.zip --output ~/memory-vault
 supermem connect github owner/repo --token ghp_xxx
+
+# `memory_connectors.memory_connect` is deprecated compatibility-only;
+# use `supermem connect` as the canonical connector CLI.
 ```
 
 ### Worker HTTP API (`:37777`)

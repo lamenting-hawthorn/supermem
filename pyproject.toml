@@ -58,7 +58,7 @@ worker = [
     "fastapi>=0.111.0",
     "uvicorn[standard]>=0.29.0",
 ]
-# ChromaDB vector retrieval (tier 3) — legacy backend; sqlite-vec is the default
+# DEPRECATED — migration/compatibility only; sqlite-vec is the canonical default
 vector = [
     "chromadb>=0.4.0",
     "sentence-transformers>=3.0.0",
@@ -97,7 +97,6 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = [
     "supermem",
-    "agent",
     "mcp_server",
     "memory_connectors",
     "worker",

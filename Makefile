@@ -176,7 +176,7 @@ connect-memory:
 	@echo "Usage: make connect-memory CONNECTOR=<type> SOURCE=<path> [OUTPUT=<path>] [MAX_ITEMS=<num>] [TOKEN=<token>]"
 	@echo ""
 	@echo "Available connectors:"
-	@uv run python -m memory_connectors.memory_connect --list
+	@uv run supermem connect --list
 	@echo ""
 	@if [ -z "$(CONNECTOR)" ] || [ -z "$(SOURCE)" ]; then \
 		echo "Examples:"; \
@@ -189,7 +189,7 @@ connect-memory:
 		echo "Error: Source path does not exist: $(SOURCE)"; \
 		exit 1; \
 	fi
-	@cmd="uv run python -m memory_connectors.memory_connect $(CONNECTOR) $(SOURCE)"; \
+	@cmd="uv run supermem connect $(CONNECTOR) $(SOURCE)"; \
 	if [ -n "$(OUTPUT)" ]; then cmd="$$cmd --output $(OUTPUT)"; fi; \
 	if [ -n "$(MAX_ITEMS)" ]; then cmd="$$cmd --max-items $(MAX_ITEMS)"; fi; \
 	if [ -n "$(TOKEN)" ]; then cmd="$$cmd --token $(TOKEN)"; fi; \
@@ -210,7 +210,7 @@ convert-chatgpt:
 		echo "Error: Export path does not exist: $(EXPORT_PATH)"; \
 		exit 1; \
 	fi
-	@cmd="uv run python -m memory_connectors.memory_connect chatgpt $(EXPORT_PATH)"; \
+	@cmd="uv run supermem connect chatgpt $(EXPORT_PATH)"; \
 	if [ -n "$(MAX_CONVERSATIONS)" ]; then cmd="$$cmd --max-items $(MAX_CONVERSATIONS)"; fi; \
 	echo "🔄 Redirecting to new connector system..."; \
 	echo "Running: $$cmd"; \

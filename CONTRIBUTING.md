@@ -11,7 +11,7 @@ supermem/
 ├── supermem/          ← Core library (supermem-core)
 │   ├── core/        Contracts: BaseRetriever, RetrievalResult, BaseModelClient, VectorStore
 │   ├── storage/     DatabaseManager (SQLite FTS5), KuzuGraphManager, ChromaManager
-│   ├── retrieval/   FTSRetriever, GraphRetriever, VectorRetriever, unavailable AgentRetriever sentinel, HybridRetriever
+│   ├── retrieval/   FTSRetriever, GraphRetriever, VectorRetriever, HybridRetriever
 │   ├── capture/     ObservationCapture, SessionManager, MemoryCompressor
 | `model/`       | OpenRouter, Ollama, Claude, LMStudio clients |
 │   ├── indexer/     VaultIndexer (watchdog live re-indexing)

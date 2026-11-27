@@ -10,27 +10,15 @@ import sys
 from pathlib import Path
 from typing import Dict, Type
 
-from memory_connectors import (
-    BaseMemoryConnector,
-    ChatGPTHistoryConnector,
-    NotionConnector,
-    NuclinoConnector,
-)
-from memory_connectors.chatgpt_history.embedding_connector import (
-    ChatGPTEmbeddingConnector,
-)
-from memory_connectors.github_live import GitHubLiveConnector
-from memory_connectors.google_docs_live import GoogleDocsLiveConnector
+from memory_connectors import BaseMemoryConnector
+from memory_connectors.registry import CONNECTOR_SPECS, load_connector_class
 
-# Registry of available connectors
+# Deprecated compatibility view over the canonical shared registry.
 CONNECTORS: Dict[str, Type[BaseMemoryConnector]] = {
-    "chatgpt": ChatGPTHistoryConnector,
-    "chatgpt-ai": ChatGPTEmbeddingConnector,
-    "notion": NotionConnector,
-    "nuclino": NuclinoConnector,
-    "github": GitHubLiveConnector,
-    "google-docs": GoogleDocsLiveConnector,
+    name: load_connector_class(name) for name in CONNECTOR_SPECS
 }
+ChatGPTHistoryConnector = CONNECTORS["chatgpt"]
+ChatGPTEmbeddingConnector = CONNECTORS["chatgpt-ai"]
 
 # Special handling for ChatGPT dual methodologies
 CHATGPT_METHODS = {
@@ -353,6 +341,10 @@ def list_connectors():
 
 
 def main():
+    print(
+        "⚠️ memory_connect is deprecated; use 'supermem connect' instead.",
+        file=sys.stderr,
+    )
     parser = argparse.ArgumentParser(
         description="Connect memory sources to mem-agent format",
         formatter_class=argparse.RawDescriptionHelpFormatter,

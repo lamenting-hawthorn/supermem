@@ -219,6 +219,17 @@ def test_factory_explicit_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     assert factory.create_vector_manager("NONE").available is False
 
 
+def test_factory_selecting_chroma_emits_deprecation_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_backends(monkeypatch, None, object())
+
+    with pytest.warns(DeprecationWarning, match="Chroma vector backend is deprecated"):
+        mgr = factory.create_vector_manager("chroma")
+
+    assert isinstance(mgr, vector_mod.ChromaManager)
+
+
 def test_factory_explicit_backend_missing_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

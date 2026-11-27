@@ -14,6 +14,7 @@ Backend semantics:
 
 from __future__ import annotations
 
+import warnings
 from typing import Any, Mapping
 
 from supermem.config import vector_backend_from_env
@@ -130,6 +131,12 @@ def create_vector_manager(backend: str | None = None) -> Any:
         log.info("vector_backend_fallback", from_="sqlite", to="chroma")
 
     if _import_chromadb() is not None:
+        warnings.warn(
+            "The Chroma vector backend is deprecated; use sqlite-vec (default) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        log.warning("vector_backend_deprecated", backend="chroma", replacement="sqlite")
         from supermem.storage.vector import ChromaManager
 
         return ChromaManager()

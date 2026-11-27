@@ -2,7 +2,7 @@ from enum import Enum
 from typing import Optional
 import os
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from agent.utils import create_memory_if_not_exists
 
@@ -39,9 +39,7 @@ class StaticMemory(BaseModel):
     user_md: str
     entities: list[EntityFile]
 
-    class Config:
-        # This allows the class to work with both v1 and v2
-        pass
+    model_config = ConfigDict()
 
     def instantiate(self, path: str):
         """

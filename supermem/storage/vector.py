@@ -10,6 +10,7 @@ honored.
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -77,6 +78,11 @@ class ChromaManager:
     _COLLECTION = "supermem_memory"
 
     def __init__(self, db_path: Path | None = None):
+        warnings.warn(
+            "The Chroma vector backend is deprecated; use sqlite-vec (default) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self._path = db_path or SUPERMEM_CHROMA_PATH
         self._chroma = _import_chroma()
         self._client: Any = None

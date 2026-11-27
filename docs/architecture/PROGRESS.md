@@ -101,3 +101,12 @@ Local static inspection plus local unit/integration tests. No external service, 
 - Added fail-fast schema validation to `BenchmarkCase.from_json`: rows missing `query_id`/`query` now raise a ValueError naming the schema mismatch and the correct harness, instead of a bare KeyError that misdiagnoses operator error as a harness bug.
 - Targeted verification: 14 passed (new schema tests + scoring + bm0-runner); end-to-end invocation against bm0-local now surfaces the actionable error.
 - Final full-suite verification: 534 passed, 7 skipped; only pre-existing Pydantic/FastAPI deprecation warnings; black, ruff (CI scope), and mypy (CI flags) pass.
+
+### Round 12 — close phase-1 deletions and deprecations
+
+- Executed the approved D1/D2/D3/D5 decisions and retired the legacy MCP wrappers. Deleted unsupported lifecycle-bypassing `supermem/hooks/`, removed the inert tier-4 `AgentRetriever` and its persistence knob, and deleted the three 410-Gone compatibility transport modules rather than preserving permanent refusal stubs.
+- Excluded `agent/` from the shipped wheel while keeping it in the source tree for retained executor/security tests. Strengthened architecture enforcement from module-level layering to an all-AST-node zero-`agent` import scan inside `supermem/`, plus a wheel-package assertion.
+- Canonicalized connector access on `supermem connect`: one lazy shared registry in `memory_connectors.registry`, new `--list`/`--output` support, unchanged positional/`--max-items`/`--token` behavior, deprecated `memory_connect` compatibility output, and Make targets delegating to the canonical CLI.
+- Deprecated Chroma as migration/compatibility-only: both factory selection and direct construction emit `DeprecationWarning`, selection emits structured `vector_backend_deprecated` logs, packaging metadata names sqlite-vec as canonical, and tests pin the warning.
+- Replaced retired-wrapper behavior tests with deletion anti-regression tests; added connector registry/CLI tests and cleared the pre-existing Pydantic v1-style `Config` warning in `agent/schemas.py`.
+- Final full-suite verification: 505 passed, 7 skipped; black, ruff (CI scope), and mypy (CI flags) pass. Warnings are the pre-existing FastAPI deprecation plus intentional Chroma deprecation warnings.

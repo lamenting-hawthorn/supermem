@@ -171,7 +171,7 @@ def test_environment_access_is_centralized_in_config() -> None:
     """Application configuration is owned by supermem/config.py.
 
     Documented exceptions: build-tooling env detection, the legacy agent
-    boundary (pending D2) including its process plumbing, and the connector
+    boundary including its process plumbing, and the connector
     plugin-local default pending connector config design.
     """
     allowed = {
@@ -312,8 +312,7 @@ def _supermem_modules() -> dict[str, Path]:
 
 def _module_level_imports(path: Path, module: str) -> set[str]:
     """Module-level imports only — function-level lazy imports are a
-    deliberate cycle-breaking technique (e.g. the tier-4 sentinel), not
-    import-time coupling."""
+    deliberate boundary/cycle management, not import-time coupling."""
     tree = ast.parse(path.read_text(), filename=str(path))
     out: set[str] = set()
     for node in tree.body:
@@ -396,3 +395,29 @@ def test_supermem_does_not_depend_outward_at_module_level() -> None:
             if any(imp == fb or imp.startswith(f"{fb}.") for fb in forbidden):
                 offenders.append(f"{name} imports {imp}")
     assert offenders == []
+
+
+def test_unsupported_hooks_package_is_deleted() -> None:
+    """Unsupported hooks bypassed lifecycle-aware storage and were deleted in D1."""
+    assert not (REPO_ROOT / "supermem/hooks").exists()
+
+
+def test_supermem_has_zero_agent_imports_anywhere() -> None:
+    """D2: the core package must have no static or lazy agent dependency.
+
+    The shipped wheel likewise excludes the legacy compatibility shell; agent/
+    remains in the source tree only so its retained security/executor tests can
+    exercise it.
+    """
+    offenders: list[str] = []
+    for path in (REPO_ROOT / "supermem").rglob("*.py"):
+        for module in _imported_modules(path):
+            if module == "agent" or module.startswith("agent."):
+                offenders.append(f"{path.relative_to(REPO_ROOT)} imports {module}")
+    assert offenders == []
+
+    import tomllib
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    packages = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"]
+    assert "agent" not in packages
