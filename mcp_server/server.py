@@ -67,7 +67,7 @@ log = get_logger(__name__)
 class ServerContext:
     db: Any = None  # DatabaseManager
     graph: Any = None  # KuzuGraphManager
-    chroma: Any = None  # ChromaManager
+    vector: Any = None  # VectorStore
     retriever: Any = None  # HybridRetriever
     capture: Any = None  # ObservationCapture
     session_mgr: Any = None  # SessionManager
@@ -713,9 +713,9 @@ async def retract_observation(
         return json.dumps({"error": "Database not initialised", "retracted": False})
     try:
         retracted = await _ctx.db.retract_observation(obs_id, reason=reason or None)
-        if retracted and _ctx.chroma is not None:
+        if retracted and _ctx.vector is not None:
             try:
-                await _ctx.chroma.delete_obs(obs_id)
+                await _ctx.vector.delete_obs(obs_id)
             except Exception as exc:
                 log.warning(
                     "retract_vector_delete_failed", obs_id=obs_id, error=str(exc)
@@ -758,17 +758,17 @@ async def _startup() -> None:
     except Exception as exc:
         log.warning("graph_init_failed", error=str(exc))
 
-    _ctx.chroma = create_vector_manager()
+    _ctx.vector = create_vector_manager()
     try:
-        _ctx.chroma.init()
+        _ctx.vector.init()
     except Exception as exc:
-        log.warning("chroma_init_failed", error=str(exc))
-        _ctx.chroma = None
+        log.warning("vector_init_failed", error=str(exc))
+        _ctx.vector = None
 
     _ctx.retriever = HybridRetriever(
         db=_ctx.db,
         graph=_ctx.graph,
-        chroma=_ctx.chroma,
+        vector=_ctx.vector,
         memory_path=str(SUPERMEM_VAULT_PATH),
     )
 
@@ -791,7 +791,7 @@ async def _startup() -> None:
         vault = VaultIndexer(
             db=_ctx.db,
             graph=_ctx.graph,
-            vector=_ctx.chroma,
+            vector=_ctx.vector,
             vault_path=SUPERMEM_VAULT_PATH,
         )
         await vault.walk()

@@ -1,6 +1,6 @@
 """HybridRetriever — RRF-fused lifecycle-aware retrieval over tiers 1–3.
 
-Content tiers (FTS5, ChromaDB vector) run concurrently and their ranked
+Content tiers (FTS5, vector) run concurrently and their ranked
 id-lists are fused with Reciprocal Rank Fusion (RRF). Lifecycle/authority
 filtering is applied AFTER fusion so retracted/superseded/archived/expired/
 out-of-validity rows can never surface regardless of where a tier ranked
@@ -22,12 +22,12 @@ from typing import TYPE_CHECKING
 
 from supermem.config import SUPERMEM_MAX_RETRIEVAL_TIER
 from supermem.core.retriever import RetrievalResult
+from supermem.core.vector_store import VectorStore
 from supermem.logging import get_logger
 
 if TYPE_CHECKING:
     from supermem.storage.database import DatabaseManager
     from supermem.storage.graph import KuzuGraphManager
-    from supermem.storage.vector import ChromaManager
 
 log = get_logger(__name__)
 
@@ -61,7 +61,7 @@ class HybridRetriever:
     Fuses the supported lifecycle-aware retrieval tiers with RRF.
 
     Usage:
-        retriever = HybridRetriever(db=db, graph=graph, chroma=chroma)
+        retriever = HybridRetriever(db=db, graph=graph, vector=vector_store)
         result = await retriever.search("who is alice?", tier_limit=3)
         obs = await retriever.get_observations(result.obs_ids)
     """
@@ -70,7 +70,7 @@ class HybridRetriever:
         self,
         db: "DatabaseManager",
         graph: "KuzuGraphManager",
-        chroma: "ChromaManager | None" = None,
+        vector: VectorStore | None = None,
         memory_path: str | None = None,
     ) -> None:
         from supermem.retrieval.fts import FTSRetriever
@@ -80,7 +80,7 @@ class HybridRetriever:
         self._db = db
         self._fts = FTSRetriever(db)
         self._graph_retriever = GraphRetriever(db, graph)
-        self._vector = VectorRetriever(chroma)
+        self._vector = VectorRetriever(vector)
         del memory_path
 
     # ── Main entry point ──────────────────────────────────────────────────────

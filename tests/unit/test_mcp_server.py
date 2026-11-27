@@ -374,7 +374,7 @@ class TestRetractObservationTool:
         mock_db.retract_observation.return_value = True
         mock_chroma = AsyncMock()
         monkeypatch.setattr(srv._ctx, "db", mock_db)
-        monkeypatch.setattr(srv._ctx, "chroma", mock_chroma)
+        monkeypatch.setattr(srv._ctx, "vector", mock_chroma)
         result = await srv.retract_observation.fn(
             obs_id=42, reason="stale", ctx=_stdio_context()
         )

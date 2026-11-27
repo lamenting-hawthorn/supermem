@@ -346,3 +346,90 @@ class TestSentenceAwareChunking:
         assert all(
             len(c) <= VaultIndexer.CHUNK_MAX_SENTENCE_CHARS + 5 for c in sent_chunks
         )
+
+
+# ── Batch vector ingestion through the canonical contract ────────────────────
+
+
+class _RecordingVectorStore:
+    """Minimal VectorStore-conformant fake capturing batch ingestion."""
+
+    def __init__(self) -> None:
+        self.batch_calls: list[list[tuple[list[str], int | None, str | None]]] = []
+        self.single_calls: list[tuple[list[str], int | None, str | None]] = []
+
+    def init(self) -> None:
+        pass
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def active_identity(self) -> dict:
+        return {"provider": "fake"}
+
+    def embedding_identity(self) -> dict:
+        return {"provider": "fake"}
+
+    async def upsert_chunks(
+        self,
+        chunks: list[str],
+        *,
+        obs_id: int | None = None,
+        source_uri: str | None = None,
+    ) -> None:
+        self.single_calls.append((chunks, obs_id, source_uri))
+
+    async def upsert_many(
+        self, items: list[tuple[list[str], int | None, str | None]]
+    ) -> None:
+        self.batch_calls.append(items)
+
+    async def search(self, query: str, limit: int = 10) -> list[tuple[int, float]]:
+        return []
+
+    async def delete_by_source(self, source_uri: str) -> None:
+        pass
+
+    async def delete_obs(self, obs_id: int) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_walk_routes_vector_ingestion_through_upsert_many(
+    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+) -> None:
+    vector = _RecordingVectorStore()
+    indexer = VaultIndexer(db=db, graph=graph, vector=vector, vault_path=vault)
+    (vault / "Alpha.md").write_text("# Alpha\n\nAlpha content here.")
+    (vault / "Beta.md").write_text("# Beta\n\nBeta content here.")
+
+    count = await indexer.walk()
+
+    assert count == 2
+    assert vector.single_calls == []
+    assert len(vector.batch_calls) == 1
+    items = vector.batch_calls[0]
+    assert len(items) == 2
+    sources = {source for _chunks, _obs, source in items}
+    assert sources == {"Alpha", "Beta"}
+    assert all(chunks for chunks, _obs, _src in items)
+    assert all(isinstance(obs, int) for _chunks, obs, _src in items)
+
+
+@pytest.mark.asyncio
+async def test_index_file_uses_per_file_upsert_not_batch(
+    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+) -> None:
+    vector = _RecordingVectorStore()
+    indexer = VaultIndexer(db=db, graph=graph, vector=vector, vault_path=vault)
+    note = vault / "Gamma.md"
+    note.write_text("# Gamma\n\nGamma content.")
+
+    await indexer.index_file(note)
+
+    assert vector.batch_calls == []
+    assert len(vector.single_calls) == 1
+    _chunks, _obs, source = vector.single_calls[0]
+    assert source == "Gamma"

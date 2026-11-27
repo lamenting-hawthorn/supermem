@@ -391,7 +391,7 @@ async def test_worker_observation_listing_excludes_retracted_rows(
         "retracted-canary", session_id=session_id
     )
     monkeypatch.setattr(worker_app, "_db", database)
-    monkeypatch.setattr(worker_app, "_chroma", None)
+    monkeypatch.setattr(worker_app, "_vector", None)
     monkeypatch.setattr(worker_app, "SUPERMEM_API_KEY", "configured-secret")
     auth = {"Authorization": "Bearer configured-secret"}
 
@@ -432,7 +432,7 @@ async def test_legacy_filter_text_is_not_embedded_in_fts_query(
     database = DatabaseManager(tmp_path / "filters.sqlite")
     await database.init()
     await database.write_observation("filtered canary fact")
-    retriever = HybridRetriever(db=database, graph=_UnavailableGraph(), chroma=None)
+    retriever = HybridRetriever(db=database, graph=_UnavailableGraph(), vector=None)
     filters_path = tmp_path / ".filters"
     filters_path.write_text("type:meeting")
     monkeypatch.setattr(primary_mcp, "FILTERS_PATH", str(filters_path))

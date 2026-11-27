@@ -105,3 +105,13 @@ def test_database_connection_is_not_accessed_outside_storage_owner() -> None:
             offenders.append(f"{path.relative_to(REPO_ROOT)}:{line}")
 
     assert offenders == []
+
+
+def test_core_vector_contract_does_not_import_storage_implementations() -> None:
+    core_contract = REPO_ROOT / "supermem/core/vector_store.py"
+    assert core_contract.exists()
+
+    assert not any(
+        module == "supermem.storage" or module.startswith("supermem.storage.")
+        for module in _imported_modules(core_contract)
+    )

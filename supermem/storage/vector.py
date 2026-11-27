@@ -201,6 +201,19 @@ class ChromaManager:
                 error=str(exc),
             )
 
+    async def upsert_many(
+        self, items: list[tuple[list[str], int | None, str | None]]
+    ) -> None:
+        """Bulk ingest as per-item ``upsert_chunks`` calls.
+
+        Chroma has no batching advantage here — embedding happens inside its
+        own collection pipeline — so the loop simply forwards each item.
+        ``upsert_chunks`` isolates and logs its own errors, so one failing
+        item never discards the rest of the batch.
+        """
+        for chunks, obs_id, source_uri in items:
+            await self.upsert_chunks(chunks, obs_id=obs_id, source_uri=source_uri)
+
     async def search(self, query: str, limit: int = 10) -> list[tuple[int, float]]:
         """Semantic search. Returns ``(obs_id, distance)`` ranked by relevance.
 

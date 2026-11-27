@@ -16,11 +16,11 @@ from supermem.config import SUPERMEM_VAULT_PATH
 from supermem.errors import VaultIndexError
 from supermem.logging import get_logger
 from supermem.privacy import PrivacyFilter
+from supermem.core.vector_store import VectorStore
 
 if TYPE_CHECKING:
     from supermem.storage.database import DatabaseManager
     from supermem.storage.graph import KuzuGraphManager
-    from supermem.storage.vector import ChromaManager
 
 log = get_logger(__name__)
 
@@ -30,8 +30,8 @@ _WIKILINK_RE = re.compile(r"\[\[([^\[\]|#]+?)(?:[|#][^\[\]]*)?\]\]")
 class VaultIndexer:
     """
     Indexes markdown files from the vault into SQLite (entity_metadata + FTS5),
-    Kuzu (entity graph edges from wikilinks) and, when available, ChromaDB
-    (semantic vector chunks).
+    Kuzu (entity graph edges from wikilinks) and, when available, the configured
+    vector backend (semantic chunks).
 
     Call walk() for a full re-index at startup.
     Call start_watcher() to begin live file-change monitoring.
@@ -41,7 +41,7 @@ class VaultIndexer:
         self,
         db: "DatabaseManager",
         graph: "KuzuGraphManager",
-        vector: "ChromaManager | None" = None,
+        vector: VectorStore | None = None,
         vault_path: Path | None = None,
     ):
         self._db = db
@@ -134,7 +134,7 @@ class VaultIndexer:
 
         Supersedes any active ``entity_content`` observations for the source,
         removes its ``entity_metadata`` row, detaches the Kuzu node, and
-        deletes the Chroma vectors. Each step degrades gracefully.
+        deletes the source vectors. Each step degrades gracefully.
         """
         name = entity_name or self._path_to_entity_name(path)
         log.info("vault_file_deleted", path=str(path), entity=name)
@@ -204,12 +204,13 @@ class VaultIndexer:
 
     async def _ingest_vectors_batch(self, jobs: list[tuple[str, str, int]]) -> None:
         """Batched vector ingest for a full walk: chunk every file, then one
-        ``upsert_many`` call so embedding runs in large batches instead of a
-        per-file ``to_thread`` round-trip. Falls back to per-file ingest when
-        the backend lacks ``upsert_many`` (e.g. the Chroma manager)."""
+        ``upsert_many`` call. Backends with native batching (sqlite-vec) embed
+        in large batches instead of paying per-file call overhead; simpler
+        backends loop internally. Either way one failing item must not discard
+        the rest of the batch — that isolation is owned by the backend."""
         if self._vector is None or not self._vector.available or not jobs:
             return
-        items: list[tuple[list[str], int, str]] = []
+        items: list[tuple[list[str], int | None, str | None]] = []
         for entity_name, clean_content, obs_id in jobs:
             try:
                 chunks = self._chunk_text(clean_content)
@@ -220,21 +221,8 @@ class VaultIndexer:
                 continue
             if chunks:
                 items.append(([c["text"] for c in chunks], obs_id, entity_name))
-        if not items:
-            return
-        upsert_many = getattr(self._vector, "upsert_many", None)
-        if callable(upsert_many):
-            await upsert_many(items)
-            return
-        for texts, obs_id, entity_name in items:
-            try:
-                await self._vector.upsert_chunks(
-                    chunks=texts, source_uri=entity_name, obs_id=obs_id
-                )
-            except Exception as exc:
-                log.warning(
-                    "vault_vector_ingest_failed", entity=entity_name, error=str(exc)
-                )
+        if items:
+            await self._vector.upsert_many(items)
 
     async def _ingest_vectors(
         self, entity_name: str, clean_content: str, obs_id: int

@@ -89,6 +89,11 @@ class UnavailableVectorManager:
     ) -> None:
         pass
 
+    async def upsert_many(
+        self, items: list[tuple[list[str], int | None, str | None]]
+    ) -> None:
+        pass
+
     async def search(self, query: str, limit: int = 10) -> list[tuple[int, float]]:
         return []
 

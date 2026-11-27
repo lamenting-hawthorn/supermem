@@ -50,7 +50,7 @@ from supermem.logging import get_logger
 from supermem.retrieval.hybrid import HybridRetriever
 from supermem.storage.database import DatabaseManager
 from supermem.storage.graph import KuzuGraphManager
-from supermem.storage.vector import ChromaManager
+from supermem.core.vector_store import VectorStore
 from supermem.storage.vector_factory import create_vector_manager
 
 log = get_logger(__name__)
@@ -59,7 +59,7 @@ log = get_logger(__name__)
 
 _db: DatabaseManager | None = None
 _graph: KuzuGraphManager | None = None
-_chroma: ChromaManager | None = None
+_vector: VectorStore | None = None
 _retriever: HybridRetriever | None = None
 
 # ── App ───────────────────────────────────────────────────────────────────────
@@ -71,14 +71,14 @@ _STATIC_DIR = Path(__file__).parent / "static"
 
 @app.on_event("startup")
 async def _startup() -> None:
-    global _db, _graph, _chroma, _retriever
+    global _db, _graph, _vector, _retriever
     _db = DatabaseManager()
     await _db.init()
     _graph = KuzuGraphManager()
     _graph.init()
-    _chroma = create_vector_manager()
-    _chroma.init()
-    _retriever = HybridRetriever(db=_db, graph=_graph, chroma=_chroma)
+    _vector = create_vector_manager()
+    _vector.init()
+    _retriever = HybridRetriever(db=_db, graph=_graph, vector=_vector)
     log.info("worker_started", port=SUPERMEM_WORKER_PORT)
 
 
@@ -130,7 +130,7 @@ async def oauth_protected_resource_metadata(request: Request) -> JSONResponse:
 async def health() -> JSONResponse:
     db_ok = await _db.health() if _db else False
     graph_ok = _graph.available if _graph else False
-    vector_ok = _chroma.available if _chroma else False
+    vector_ok = _vector.available if _vector else False
     status = "ok" if db_ok else "degraded"
     return JSONResponse(
         {
@@ -285,9 +285,9 @@ async def retract_observation_endpoint(
     )
     if not retracted:
         raise HTTPException(404, "Observation not found")
-    if _chroma is not None:
+    if _vector is not None:
         try:
-            await _chroma.delete_obs(obs_id)
+            await _vector.delete_obs(obs_id)
         except Exception as exc:
             log.warning("retract_vector_delete_failed", obs_id=obs_id, error=str(exc))
     return JSONResponse({"obs_id": obs_id, "retracted": True})
@@ -299,7 +299,7 @@ async def rebuild_index(_: None = Depends(_require_auth)) -> JSONResponse:
         raise HTTPException(503, "Storage not available")
     try:
         indexer = VaultIndexer(
-            db=_db, graph=_graph, vector=_chroma, vault_path=SUPERMEM_VAULT_PATH
+            db=_db, graph=_graph, vector=_vector, vault_path=SUPERMEM_VAULT_PATH
         )
         count = await asyncio.wait_for(indexer.walk(), timeout=300)
         return JSONResponse({"status": "ok", "files_indexed": count})

@@ -76,7 +76,7 @@ def chroma() -> ChromaManager:
 async def retriever(
     db: DatabaseManager, graph: KuzuGraphManager, chroma: ChromaManager
 ) -> HybridRetriever:
-    return HybridRetriever(db=db, graph=graph, chroma=chroma)
+    return HybridRetriever(db=db, graph=graph, vector=chroma)
 
 
 @pytest.mark.asyncio

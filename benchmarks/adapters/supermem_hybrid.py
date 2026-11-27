@@ -142,7 +142,7 @@ class SupermemHybridAdapter(SupermemFtsAdapter):
                 if self._graph is not None
                 else KuzuGraphManager(workspace / "graph-unused" / "g.kz")
             ),
-            chroma=self._vector,
+            vector=self._vector,
         )
 
     async def retrieve(self, query: str, k: int = 10) -> list[CitedResult]:

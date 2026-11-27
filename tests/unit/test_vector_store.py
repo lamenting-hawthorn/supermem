@@ -328,3 +328,70 @@ async def test_chroma_search_shape_unaffected(
         assert isinstance(dist, float)
     await mgr.delete_by_source("note.md")
     assert await mgr.search("hello", limit=5) == []
+
+
+def test_vector_store_protocol_is_implemented_by_all_backends() -> None:
+    from supermem.core.vector_store import VectorStore
+    from supermem.storage.vector_factory import UnavailableVectorManager
+
+    assert isinstance(ChromaManager(), VectorStore)
+    assert isinstance(vector_sqlite.SqliteVecManager(), VectorStore)
+    assert isinstance(UnavailableVectorManager(), VectorStore)
+
+
+def test_hybrid_vector_constructor_uses_backend_neutral_name() -> None:
+    import inspect
+
+    from supermem.retrieval.hybrid import HybridRetriever
+    from supermem.retrieval.vector import VectorRetriever
+
+    hybrid_params = inspect.signature(HybridRetriever).parameters
+    vector_params = inspect.signature(VectorRetriever).parameters
+    assert "vector" in hybrid_params
+    assert "chroma" not in hybrid_params
+    assert "vector" in vector_params
+    assert "chroma" not in vector_params
+
+
+def test_vector_store_protocol_includes_bulk_upsert() -> None:
+    import inspect
+
+    from supermem.core.vector_store import VectorStore
+
+    assert callable(getattr(VectorStore, "upsert_many", None))
+    sig = inspect.signature(VectorStore.upsert_many)
+    assert "items" in sig.parameters
+
+
+@pytest.mark.asyncio
+async def test_chroma_upsert_many_stores_chunks_with_per_item_isolation(
+    enabled_chroma: None, tmp_path: Path
+) -> None:
+    mgr = ChromaManager(db_path=tmp_path / "chroma")
+    mgr.init()
+    assert mgr.available
+    await mgr.upsert_many(
+        [
+            (["alpha one", "alpha two"], 1, "a.md"),
+            (["beta three"], 2, "b.md"),
+        ]
+    )
+    results_a = await mgr.search("alpha", limit=5)
+    results_b = await mgr.search("beta", limit=5)
+    assert any(oid == 1 for oid, _ in results_a)
+    assert any(oid == 2 for oid, _ in results_b)
+
+
+def test_unavailable_manager_upsert_many_is_noop() -> None:
+    import asyncio
+
+    from supermem.storage.vector_factory import UnavailableVectorManager
+
+    mgr = UnavailableVectorManager()
+    asyncio.run(mgr.upsert_many([(["x"], 1, "s.md")]))
+
+
+def test_vault_indexer_does_not_use_dynamic_attribute_lookup() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    source = (repo_root / "supermem/indexer/vault.py").read_text()
+    assert "getattr(" not in source
