@@ -71,3 +71,37 @@ def test_embedding_ownership_does_not_depend_on_backends_or_factory() -> None:
         module in forbidden or any(module.startswith(f"{name}.") for name in forbidden)
         for module in _imported_modules(embedding_module)
     )
+
+
+def _external_private_connection_accesses(path: Path) -> list[int]:
+    tree = ast.parse(path.read_text(), filename=str(path))
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "_conn":
+            if isinstance(node.value, ast.Name) and node.value.id == "self":
+                continue
+            lines.append(node.lineno)
+    return lines
+
+
+def test_database_connection_is_not_accessed_outside_storage_owner() -> None:
+    production_roots = [
+        "agent",
+        "benchmarks",
+        "mcp_server",
+        "memory_connectors",
+        "supermem",
+        "worker",
+    ]
+    offenders: list[str] = []
+    production_files = [
+        path for root in production_roots for path in (REPO_ROOT / root).rglob("*.py")
+    ]
+    production_files.extend(
+        path for name in ("chat_cli.py",) if (path := REPO_ROOT / name).exists()
+    )
+    for path in production_files:
+        for line in _external_private_connection_accesses(path):
+            offenders.append(f"{path.relative_to(REPO_ROOT)}:{line}")
+
+    assert offenders == []

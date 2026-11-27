@@ -574,3 +574,91 @@ async def test_set_validity_window_missing_id_returns_false(
     db: DatabaseManager,
 ) -> None:
     assert await db.set_validity_window(999999, valid_from=0.0) is False
+
+
+@pytest.mark.asyncio
+async def test_list_recent_sessions_includes_active_observation_counts(
+    db: DatabaseManager,
+) -> None:
+    first = await db.create_session()
+    second = await db.create_session()
+    active_id = await db.write_observation("active row", session_id=second)
+    retracted_id = await db.write_observation("retracted row", session_id=second)
+    assert active_id != retracted_id
+    assert await db.retract_observation(retracted_id)
+
+    sessions = await db.list_recent_sessions(limit=10)
+
+    by_id = {row["id"]: row for row in sessions}
+    assert set(sessions[0]) == {"id", "started_at", "ended_at", "summary", "obs_count"}
+    assert by_id[first]["obs_count"] == 0
+    assert by_id[second]["obs_count"] == 1
+    assert sessions[0]["id"] == second
+
+
+@pytest.mark.asyncio
+async def test_list_active_observations_filters_and_paginates(
+    db: DatabaseManager,
+) -> None:
+    first_session = await db.create_session()
+    other_session = await db.create_session()
+    first_id = await db.write_observation(
+        "first observation", session_id=first_session, obs_type="note"
+    )
+    second_id = await db.write_observation(
+        "second observation", session_id=first_session, obs_type="observation"
+    )
+    other_id = await db.write_observation(
+        "other session", session_id=other_session, obs_type="note"
+    )
+    retracted_id = await db.write_observation(
+        "retracted observation", session_id=first_session, obs_type="note"
+    )
+    assert await db.retract_observation(retracted_id)
+
+    rows = await db.list_active_observations(
+        session_id=first_session, limit=10, offset=0
+    )
+
+    assert [row["id"] for row in rows] == [second_id, first_id]
+    assert rows[0]["content"] == "second observation"
+    assert set(rows[0]) == {
+        "id",
+        "session_id",
+        "created_at",
+        "content",
+        "tier_used",
+        "latency_ms",
+        "type",
+    }
+
+    notes = await db.list_active_observations(obs_type="note", limit=10, offset=0)
+    assert [row["id"] for row in notes] == [other_id, first_id]
+
+    page = await db.list_active_observations(
+        session_id=first_session, limit=1, offset=1
+    )
+    assert [row["id"] for row in page] == [first_id]
+
+
+@pytest.mark.asyncio
+async def test_management_views_include_status_active_rows_outside_retrieval_window(
+    db: DatabaseManager,
+) -> None:
+    session_id = await db.create_session()
+    now = time.time()
+    future_id = await db.write_observation(
+        "future retrieval window", session_id=session_id, valid_from=now + 3600
+    )
+    expired_id = await db.write_observation(
+        "expired retrieval window", session_id=session_id, valid_until=now - 1
+    )
+
+    assert await db.active_obs_ids([future_id, expired_id]) == []
+
+    sessions = await db.list_recent_sessions(limit=10)
+    session = next(row for row in sessions if row["id"] == session_id)
+    assert session["obs_count"] == 2
+
+    rows = await db.list_active_observations(session_id=session_id, limit=10, offset=0)
+    assert {row["id"] for row in rows} == {future_id, expired_id}

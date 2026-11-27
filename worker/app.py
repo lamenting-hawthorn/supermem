@@ -151,30 +151,7 @@ async def list_sessions(
     if not _db:
         raise HTTPException(503, "Database not available")
     try:
-        async with _db._conn.execute(  # type: ignore[union-attr]
-            "SELECT id, started_at, ended_at, summary FROM sessions ORDER BY started_at DESC LIMIT ?",
-            (limit,),
-        ) as cur:
-            rows = await cur.fetchall()
-        sessions = []
-        for row in rows:
-            sid = row[0]
-            async with _db._conn.execute(  # type: ignore[union-attr]
-                "SELECT COUNT(*) FROM observations "
-                "WHERE session_id = ? AND status = 'active'",
-                (sid,),
-            ) as cur2:
-                obs_count = (await cur2.fetchone())[0]
-            sessions.append(
-                {
-                    "id": sid,
-                    "started_at": row[1],
-                    "ended_at": row[2],
-                    "summary": row[3],
-                    "obs_count": obs_count,
-                }
-            )
-        return JSONResponse(sessions)
+        return JSONResponse(await _db.list_recent_sessions(limit=limit))
     except Exception as exc:
         raise HTTPException(500, str(exc))
 
@@ -190,23 +167,13 @@ async def list_observations(
     if not _db:
         raise HTTPException(503, "Database not available")
     try:
-        where_clauses = ["status = 'active'"]
-        params: list[Any] = []
-        if session_id is not None:
-            where_clauses.append("session_id = ?")
-            params.append(session_id)
-        if obs_type is not None:
-            where_clauses.append("type = ?")
-            params.append(obs_type)
-        where = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
-        params += [limit, offset]
-        async with _db._conn.execute(  # type: ignore[union-attr]
-            f"SELECT id, session_id, created_at, content, tier_used, latency_ms, type "
-            f"FROM observations {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
-            params,
-        ) as cur:
-            rows = await cur.fetchall()
-        return JSONResponse([dict(r) for r in rows])
+        rows = await _db.list_active_observations(
+            session_id=session_id,
+            obs_type=obs_type,
+            limit=limit,
+            offset=offset,
+        )
+        return JSONResponse(rows)
     except Exception as exc:
         raise HTTPException(500, str(exc))
 

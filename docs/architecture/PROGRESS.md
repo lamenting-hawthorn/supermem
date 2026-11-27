@@ -31,3 +31,10 @@ Local static inspection plus local unit/integration tests. No external service, 
 - Migrated all in-repository `create_vector_manager()` callers to the factory module and removed the ambiguous re-export surface from `supermem/storage/vector.py`.
 - Independent review identified late-binding risk from eager backend imports, missing architecture coverage for the new embedding module, and missing behavior tests for live endpoint/path resolution. All three were addressed; undocumented downstream helper-import compatibility is recorded as pending decision D7.
 - Targeted verification: 134 passed, 4 skipped across architecture/vector/hybrid/rerank/MCP tests; black, ruff, and mypy passed for touched surfaces. Final full-suite verification: 499 passed, 6 skipped, coverage 69.40%; the only warnings are the pre-existing Pydantic/FastAPI deprecations.
+### Round 3 — encapsulate Worker dashboard queries
+
+- Added failing tests for missing database-owned dashboard methods and external private-connection access.
+- Added `DatabaseManager.list_recent_sessions()` and `DatabaseManager.list_active_observations()`; migrated `/sessions` and `/observations` off `_db._conn`.
+- Preserved the dashboard's status-based active semantics and response fields; added tests proving retrieval-invisible but status-active rows remain manageable.
+- Independent review found a full-history aggregate regression in the first consolidated SQL shape. The final query limits recent sessions before joining/counting and keeps response shapes pinned. The architecture scan was extended to root production entry points.
+- Targeted verification: 122 passed initially, then 54 passed after review hardening for database/security/architecture surfaces; black, ruff, and mypy passed. Final full-suite verification: 503 passed, 6 skipped, coverage 70.13%; the only warnings are the pre-existing Pydantic/FastAPI deprecations.

@@ -374,6 +374,36 @@ class DatabaseManager(BaseStorage):
         except Exception as exc:
             raise StorageError(f"close_session failed: {exc}") from exc
 
+    async def list_recent_sessions(self, limit: int = 20) -> list[dict]:
+        """Return recent sessions with counts of observations whose status is active.
+
+        This is the management/dashboard view: ``active`` here is the stored
+        lifecycle status, not a retrieval-visibility predicate. Retrieval
+        visibility additionally applies expiry and effective-time windows.
+        """
+        conn = await self._ensure_init()
+        try:
+            async with conn.execute(
+                """WITH recent_sessions AS (
+                       SELECT id, started_at, ended_at, summary
+                       FROM sessions
+                       ORDER BY started_at DESC, id DESC
+                       LIMIT ?
+                   )
+                   SELECT s.id, s.started_at, s.ended_at, s.summary,
+                          COUNT(o.id) AS obs_count
+                   FROM recent_sessions s
+                   LEFT JOIN observations o
+                     ON o.session_id = s.id AND o.status = 'active'
+                   GROUP BY s.id
+                   ORDER BY s.started_at DESC, s.id DESC""",
+                (limit,),
+            ) as cur:
+                rows = await cur.fetchall()
+            return [dict(row) for row in rows]
+        except Exception as exc:
+            raise StorageError(f"list_recent_sessions failed: {exc}") from exc
+
     # ── Observations ──────────────────────────────────────────────────────────
 
     async def write_observation(
@@ -652,6 +682,42 @@ class DatabaseManager(BaseStorage):
             rows = await cur.fetchall()
         active = {row[0] for row in rows}
         return [obs_id for obs_id in ids if obs_id in active]
+
+    async def list_active_observations(
+        self,
+        *,
+        session_id: int | None = None,
+        obs_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict]:
+        """Return a paginated management view of status-active observations.
+
+        Like :meth:`list_recent_sessions`, this preserves the dashboard's
+        status-based meaning of active rather than applying the stricter
+        retrieval-visibility windows.
+        """
+        conn = await self._ensure_init()
+        where_clauses = ["status = 'active'"]
+        params: list[Any] = []
+        if session_id is not None:
+            where_clauses.append("session_id = ?")
+            params.append(session_id)
+        if obs_type is not None:
+            where_clauses.append("type = ?")
+            params.append(obs_type)
+        where = "WHERE " + " AND ".join(where_clauses)
+        params.extend((limit, offset))
+        try:
+            async with conn.execute(
+                "SELECT id, session_id, created_at, content, tier_used, latency_ms, type "
+                f"FROM observations {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                params,
+            ) as cur:
+                rows = await cur.fetchall()
+            return [dict(row) for row in rows]
+        except Exception as exc:
+            raise StorageError(f"list_active_observations failed: {exc}") from exc
 
     async def get_observations(self, ids: list[int]) -> list[dict]:
         """Batch fetch full observation records by IDs."""
