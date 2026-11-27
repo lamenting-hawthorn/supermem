@@ -774,9 +774,9 @@ async def _startup() -> None:
 
     # ── Non-critical: model client (optional, for compression/summaries) ─────
     try:
-        from supermem.core.model_client import BaseModelClient
+        from supermem.model.base import create_model_client_from_env
 
-        _ctx.model_client = BaseModelClient.from_env()
+        _ctx.model_client = create_model_client_from_env()
     except Exception as exc:
         log.info("model_client_unavailable", reason=str(exc))
         _ctx.model_client = None

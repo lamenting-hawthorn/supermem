@@ -1,8 +1,7 @@
-"""BaseModelClient ABC — abstracts LLM provider behind a uniform chat interface."""
+"""BaseModelClient ABC — abstracts LLM providers behind a uniform chat interface."""
 
 from __future__ import annotations
 
-import os
 from abc import ABC, abstractmethod
 
 
@@ -13,8 +12,10 @@ class BaseModelClient(ABC):
     Contract rules:
     - chat_completion() MUST be async.
     - chat_completion() MUST raise LLMProviderError (from supermem.errors) on failure.
-    - from_env() MUST read SUPERMEM_LLM_PROVIDER and return the matching subclass.
     - Subclasses MUST NOT import from storage, retrieval, or capture layers.
+
+    Provider selection belongs to the implementation/composition layer
+    (`supermem.model`), not to this dependency-neutral contract.
     """
 
     @abstractmethod
@@ -38,16 +39,3 @@ class BaseModelClient(ABC):
         Raises:
             LLMProviderError: On any provider-side failure.
         """
-
-    @classmethod
-    def from_env(cls) -> "BaseModelClient":
-        """
-        Factory: reads SUPERMEM_LLM_PROVIDER env var, returns the matching subclass.
-
-        Supported values: openrouter | ollama | vllm | claude | lmstudio
-        Defaults to openrouter.
-        """
-        from supermem.model.base import get_client_for_provider  # noqa: PLC0415
-
-        provider = os.getenv("SUPERMEM_LLM_PROVIDER", "openrouter").strip().lower()
-        return get_client_for_provider(provider)

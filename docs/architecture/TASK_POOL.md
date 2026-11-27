@@ -9,7 +9,7 @@ end with migrated callers, deleted superseded code where safe, verification, and
 
 | ID | Task | Why | Status |
 | --- | --- | --- | --- |
-| A1 | Break model contract/implementation cycle by moving provider selection out of `core.model_client` or otherwise inverting the dependency. | Exact module cycle; core contract should not know implementations. | ready |
+| A1 | Break model contract/implementation cycle by moving provider selection out of `core.model_client` or otherwise inverting the dependency. | Exact module cycle; core contract should not know implementations. | done |
 | A2 | Introduce a canonical vector-store protocol, rename generic `chroma` constructor/state to `vector`, and split embedding-provider resolution from backend selection enough to remove the vector module cycle. | Exact module cycle; sqlite-vec is canonical but types/names still say Chroma. | ready |
 | A3 | Make versions single-sourced: package metadata/import version/worker API version agree or are generated from one owner. | Current truth conflict (`0.4.0`, `0.3.1`, `2.0.0`). | ready |
 | A4 | Add database-owned query methods for worker sessions/observations and migrate Worker off `_db._conn`. | Restores storage encapsulation without behavior change. | ready |
@@ -40,6 +40,7 @@ end with migrated callers, deleted superseded code where safe, verification, and
 | D3 | Which connector CLI is canonical: installed `supermem connect`, Make/legacy `memory_connect`, or a unified command preserving both spellings during migration? | Both are real user-facing entry points with overlapping behavior. | pending-decision |
 | D4 | Is `LocalCitedMemory` an internal benchmark oracle or a public reproducibility contract? | Moving/renaming it affects benchmark receipt comparability. | pending-decision |
 | D5 | Should Chroma remain a supported optional backend, a migration-only compatibility layer, or be deleted after a deprecation window? | It is an explicit documented backend, so deletion is not a unilateral architecture cleanup. | pending-decision |
+| D6 | Is `BaseModelClient.from_env()` used by any downstream library consumer despite being undocumented? | Round 1 removed this cycle-forming convenience factory after migrating the only in-repository caller. If downstream use is discovered, restore source compatibility through a dependency-inversion design that does not reintroduce core-to-implementation coupling. | pending-decision |
 
 ## Explicit non-goals for current governance
 

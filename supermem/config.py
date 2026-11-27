@@ -15,7 +15,12 @@ load_dotenv()
 
 # ── LLM provider ──────────────────────────────────────────────────────────────
 
-SUPERMEM_LLM_PROVIDER: str = os.getenv("SUPERMEM_LLM_PROVIDER", "openrouter").lower()
+
+def llm_provider_from_env() -> str:
+    return os.getenv("SUPERMEM_LLM_PROVIDER", "openrouter").strip().lower()
+
+
+SUPERMEM_LLM_PROVIDER: str = llm_provider_from_env()
 SUPERMEM_LLM_MODEL: str = os.getenv("SUPERMEM_LLM_MODEL", "")
 
 OPENROUTER_API_KEY: str = os.getenv("OPENROUTER_API_KEY", "")

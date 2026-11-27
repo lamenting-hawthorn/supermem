@@ -42,6 +42,13 @@ def get_client_for_provider(provider: str) -> BaseModelClient:
     return cls()
 
 
+def create_model_client_from_env() -> BaseModelClient:
+    """Create the provider client selected by the current process environment."""
+    from supermem.config import llm_provider_from_env
+
+    return get_client_for_provider(llm_provider_from_env())
+
+
 # ── OpenRouter ────────────────────────────────────────────────────────────────
 
 

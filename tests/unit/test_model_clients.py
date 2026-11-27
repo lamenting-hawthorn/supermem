@@ -177,3 +177,16 @@ def test_get_client_for_provider_ollama() -> None:
 def test_get_client_for_provider_unknown_raises() -> None:
     with pytest.raises(ProviderNotConfiguredError):
         get_client_for_provider("nonexistent_provider")
+
+
+def test_create_model_client_from_env_uses_live_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from supermem.model.base import create_model_client_from_env
+
+    import supermem.config as cfg
+
+    monkeypatch.setattr(cfg, "SUPERMEM_LLM_PROVIDER", "openrouter")
+    monkeypatch.setenv("SUPERMEM_LLM_PROVIDER", "ollama")
+
+    assert isinstance(create_model_client_from_env(), OllamaClient)
