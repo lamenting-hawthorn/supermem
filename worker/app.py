@@ -50,6 +50,7 @@ from supermem.logging import get_logger
 from supermem.retrieval.hybrid import HybridRetriever
 from supermem.storage.database import DatabaseManager
 from supermem.storage.graph import KuzuGraphManager
+from supermem import __version__ as supermem_version
 from supermem.composition import MemoryStores, open_memory_stores
 from supermem.core.vector_store import VectorStore
 
@@ -65,7 +66,7 @@ _retriever: HybridRetriever | None = None
 
 # ── App ───────────────────────────────────────────────────────────────────────
 
-app = FastAPI(title="Recall Worker", version="2.0.0", docs_url="/docs")
+app = FastAPI(title="supermem Worker", version=supermem_version, docs_url="/docs")
 
 _STATIC_DIR = Path(__file__).parent / "static"
 

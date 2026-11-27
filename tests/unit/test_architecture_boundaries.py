@@ -266,3 +266,30 @@ def test_servers_use_canonical_memory_composition() -> None:
                     "create_vector_manager",
                     "HybridRetriever",
                 }, f"{relative}:{node.lineno} constructs {name} directly"
+
+
+def test_package_version_is_single_sourced() -> None:
+    """pyproject.toml is the only version truth; __version__ derives from it."""
+    import tomllib
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    package_version = pyproject["project"]["version"]
+
+    import supermem
+
+    assert supermem.__version__ == package_version
+    assert supermem.__version__ != "0.0+uninstalled"
+
+
+def test_no_vestigial_nested_package_metadata() -> None:
+    """One package is built from the root pyproject; nested pyproject files
+    describe a uv workspace that never existed and must not return."""
+    for nested in ("supermem", "agent", "mcp_server", "memory_connectors"):
+        assert not (REPO_ROOT / nested / "pyproject.toml").exists(), nested
+
+
+def test_worker_api_version_tracks_package_version() -> None:
+    import worker.app as worker_app
+    import supermem
+
+    assert worker_app.app.version == supermem.__version__

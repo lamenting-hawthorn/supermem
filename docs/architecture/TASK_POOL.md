@@ -11,7 +11,7 @@ end with migrated callers, deleted superseded code where safe, verification, and
 | --- | --- | --- | --- |
 | A1 | Break model contract/implementation cycle by moving provider selection out of `core.model_client` or otherwise inverting the dependency. | Exact module cycle; core contract should not know implementations. | done |
 | A2 | Introduce a canonical vector-store protocol, rename generic `chroma` constructor/state to `vector`, and split embedding-provider resolution from backend selection enough to remove the vector module cycle. | Exact module cycle removed in round 2; protocol/naming migration completed in round 4 (ADR-0005). | done |
-| A3 | Make versions single-sourced: package metadata/import version/worker API version agree or are generated from one owner. | Current truth conflict (`0.4.0`, `0.3.1`, `2.0.0`). | ready |
+| A3 | Make versions single-sourced: package metadata/import version/worker API version agree or are generated from one owner. | Completed in round 9 (ADR-0010): pyproject is the sole truth; vestigial nested packaging deleted. | done |
 | A4 | Add database-owned query methods for worker sessions/observations and migrate Worker off `_db._conn`. | Restores storage encapsulation without behavior change. | done |
 | A5 | Add narrow database-owned methods needed by vault indexing/benchmarks and migrate `_ensure_init` external callers. | Removes private interface leakage. | ready |
 | A6 | Route hook retrieval/writes through database-owned lifecycle-aware operations or delete the hooks if they are unsupported. | Hooks currently bypass active/retracted/expired filtering and duplicate schema logic. | ready |

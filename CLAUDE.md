@@ -56,15 +56,18 @@ CI runs pytest + black formatting checks (`.github/workflows/ci.yml`).
 
 ## Architecture
 
-### Workspace Structure
+### Repository Layout
 
-uv workspace monorepo with four packages:
+One Python package (`supermem`, built from the root `pyproject.toml`) whose
+wheel bundles all top-level modules. There is no uv workspace — the nested
+`pyproject.toml` files that once implied one were removed as vestigial; treat
+the root file as the only packaging truth.
 
-| Package | Path | Purpose |
-|---------|------|---------|
+| Module | Path | Purpose |
+|--------|------|---------|
 | `agent` | `agent/` | Disabled raw-vault Agent compatibility shell and restricted local executor |
-| `mcp-server` | `mcp_server/` | FastMCP wrapper exposing lifecycle-aware memory tools over stdio + HTTP |
-| `supermem-core` | `supermem/` | v2 layer — hybrid retrieval, graph/vector/SQLite storage, session tracking, Worker HTTP API |
+| `mcp_server` | `mcp_server/` | FastMCP wrapper exposing lifecycle-aware memory tools over stdio + HTTP |
+| `supermem` | `supermem/` | v2 layer — hybrid retrieval, graph/vector/SQLite storage, session tracking, Worker HTTP API |
 | `memory_connectors` | `memory_connectors/` | Plugin system for importing data (ChatGPT, Notion, Nuclino, GitHub, Google Docs) |
 
 ### Data Flow

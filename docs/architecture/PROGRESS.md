@@ -78,3 +78,10 @@ Local static inspection plus local unit/integration tests. No external service, 
 - Anti-regression: architecture test forbids direct `DatabaseManager`/`create_vector_manager`/`HybridRetriever` construction in both servers. CI lint extended to `worker/` and `benchmarks/` after the round surfaced a dead import through the lint gap; connector lint debt recorded as A10.
 - Migration hazard caught and fixed: the worker startup migration initially half-applied because the retraction pattern differed; verified no partial state remained before proceeding. Two tests mocking the old internal structure were migrated to the delegation contract.
 - Targeted verification: composition/architecture/MCP/security/primary-process suites pass; black, ruff, and mypy passed. Final full-suite verification: 526 passed, 7 skipped; the only warnings are the pre-existing Pydantic/FastAPI deprecations.
+### Round 9 — single-source packaging and version truth
+
+- Analysis proved the documented "uv workspace with four packages" never existed: `uv.lock` contains exactly one project package, the root pyproject builds one wheel bundling all modules, and nothing referenced the three nested pyprojects (one depended on a nonexistent workspace).
+- `supermem/__init__.py` now derives `__version__` from installed package metadata (0.4.0, correcting the stale 0.3.1); the Worker FastAPI app tracks the package version, replacing the fossil 2.0.0/Recall surface. No consumers of `__version__` exist beyond metadata.
+- Deleted the vestigial nested pyprojects and verified `uv lock --check`/`uv sync --frozen --dry-run` unaffected. Corrected CLAUDE.md's false workspace documentation.
+- Architecture tests pin version single-sourcing, nested-file deletion, and worker/package version agreement.
+- Targeted verification: architecture suite passes; black, ruff, and mypy passed. Final full-suite verification: 529 passed, 7 skipped; the only warnings are the pre-existing Pydantic/FastAPI deprecations.
