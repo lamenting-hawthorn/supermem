@@ -436,7 +436,7 @@ class VaultIndexer:
     @classmethod
     def index_paths(cls, paths: list[Path]) -> None:  # type: ignore[misc]
         """
-        Sync class-level entry point used by BaseConnector.run().
+        Sync class-level entry point used by the memory connectors.
         Creates temporary storage instances for the index run.
         """
         from supermem.storage.database import DatabaseManager

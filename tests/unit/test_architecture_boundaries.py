@@ -197,3 +197,47 @@ def test_environment_access_is_centralized_in_config() -> None:
             offenders.append(f"{relative}:{line}")
 
     assert offenders == []
+
+
+def test_single_canonical_connector_contract() -> None:
+    """All connectors implement memory_connectors' BaseMemoryConnector.
+
+    supermem/core/connector.py was a speculative parallel contract with zero
+    implementations; it must not be reintroduced — one canonical connector
+    abstraction owns the semantics.
+    """
+    assert not (REPO_ROOT / "supermem/core/connector.py").exists()
+
+    from memory_connectors.base import BaseMemoryConnector
+
+    connector_dir = REPO_ROOT / "memory_connectors"
+    subclass_count = 0
+    for path in sorted(connector_dir.glob("*/connector.py")):
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                bases = [b.id for b in node.bases if isinstance(b, ast.Name)] + [
+                    b.attr for b in node.bases if isinstance(b, ast.Attribute)
+                ]
+                if "BaseMemoryConnector" in bases:
+                    subclass_count += 1
+                elif node.name.endswith("Connector"):
+                    raise AssertionError(
+                        f"{path.relative_to(REPO_ROOT)}: {node.name} does not "
+                        "subclass BaseMemoryConnector"
+                    )
+    assert subclass_count >= 5
+
+
+def test_core_has_no_parallel_storage_abstraction() -> None:
+    """DatabaseManager is the canonical storage implementation.
+
+    BaseStorage was a false abstraction: one implementer, no polymorphic
+    consumer, shallow forwarding methods. It must not be reintroduced.
+    """
+    assert not (REPO_ROOT / "supermem/core/storage.py").exists()
+
+    import supermem.core as core
+
+    assert "BaseConnector" not in core.__all__
+    assert "BaseStorage" not in core.__all__

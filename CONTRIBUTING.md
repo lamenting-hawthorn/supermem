@@ -9,7 +9,7 @@ supermem is a uv workspace monorepo. Three packages share a virtual environment:
 ```
 supermem/
 ├── supermem/          ← Core library (supermem-core)
-│   ├── core/        ABCs: BaseRetriever, BaseStorage, BaseModelClient, BaseConnector
+│   ├── core/        Contracts: BaseRetriever, RetrievalResult, BaseModelClient, VectorStore
 │   ├── storage/     DatabaseManager (SQLite FTS5), KuzuGraphManager, ChromaManager
 │   ├── retrieval/   FTSRetriever, GraphRetriever, VectorRetriever, unavailable AgentRetriever sentinel, HybridRetriever
 │   ├── capture/     ObservationCapture, SessionManager, MemoryCompressor
@@ -35,7 +35,7 @@ HybridRetriever.search(query, tier_limit=3, min_results=3)
     │
     ├── FTSRetriever      tier=1  always available  wraps db.fts_search()
     ├── GraphRetriever    tier=2  requires kuzu     BFS from seed obs_ids → entity names → more obs_ids
-    ├── VectorRetriever   tier=3  SUPERMEM_VECTOR=true  cosine similarity via ChromaDB
+    ├── VectorRetriever   tier=3  SUPERMEM_VECTOR=true  semantic search via the configured vector backend
     └── Tier 4 Agent navigation is unavailable pending a source-aware
         lifecycle broker; requests above tier 3 are capped everywhere.
 ```

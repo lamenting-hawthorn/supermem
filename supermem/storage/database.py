@@ -11,7 +11,6 @@ from typing import Any
 import aiosqlite
 
 from supermem.config import SUPERMEM_DB_PATH, SUPERMEM_OBS_TTL_DAYS
-from supermem.core.storage import BaseStorage
 from supermem.errors import StorageError
 from supermem.logging import get_logger
 from supermem.privacy import PrivacyFilter
@@ -88,7 +87,7 @@ CREATE INDEX IF NOT EXISTS idx_observations_hash ON observations(content_hash);
 """
 
 
-class DatabaseManager(BaseStorage):
+class DatabaseManager:
     """
     SQLite-backed storage with FTS5 full-text search.
 
@@ -350,18 +349,7 @@ class DatabaseManager(BaseStorage):
     async def __aexit__(self, *_: Any) -> None:
         await self.close()
 
-    # ── BaseStorage interface ─────────────────────────────────────────────────
-
-    async def write(self, record: dict) -> int:
-        """Generic write — routes to the correct table via record['_table'] key."""
-        table = record.pop("_table", "observations")
-        if table == "observations":
-            return await self.write_observation(**record)
-        raise StorageError(f"Unknown table: {table}")
-
-    async def read(self, id: int) -> dict | None:
-        obs = await self.get_observations([id])
-        return obs[0] if obs else None
+    # ── Hard delete and liveness ────────────────────────────────────────────
 
     async def delete(self, id: int) -> bool:
         conn = await self._ensure_init()

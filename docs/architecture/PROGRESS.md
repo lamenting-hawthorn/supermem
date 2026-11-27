@@ -62,3 +62,10 @@ Local static inspection plus local unit/integration tests. No external service, 
 - Documented five explicit scan exceptions: the config owner, legacy agent boundary settings and process plumbing (D2), build tooling, and one connector plugin-local default.
 - Independent review verified no circular import (config imports nothing from supermem), exact timing preservation, and that the untested hook modules still import cleanly.
 - Targeted verification: 184 passed, 4 skipped across MCP/rerank/vector/architecture/security surfaces; black, ruff, and mypy passed. Final full-suite verification: 518 passed, 7 skipped; the only warnings are the pre-existing Pydantic/FastAPI deprecations.
+### Round 7 — delete false connector and storage abstractions
+
+- Caller analysis proved `BaseConnector` had zero implementations (all five real connectors subclass `BaseMemoryConnector` and call `VaultIndexer.index_paths` directly) and `BaseStorage` had one implementer with no polymorphic consumer; its forced `write`/`read` forwarders had zero callers anywhere.
+- Deleted both files plus the dead forwarding methods. Kept concrete `delete`/`health` on DatabaseManager — real direct consumers in tests and the Worker health endpoint.
+- Anti-regression: architecture tests pin the single canonical connector contract (every connector subclasses `BaseMemoryConnector`, parallel core abstractions cannot reappear).
+- Updated CONTRIBUTING.md's stale core/ABC and vector-tier descriptions.
+- Targeted verification: architecture/database/full-query suites pass; black, ruff, and mypy passed. Final full-suite verification: 520 passed, 7 skipped; the only warnings are the pre-existing Pydantic/FastAPI deprecations.

@@ -24,7 +24,7 @@ end with migrated callers, deleted superseded code where safe, verification, and
 | ID | Task | Why | Status |
 | --- | --- | --- | --- |
 | B1 | Extract shared application composition/service for database+graph+vector+retriever startup and retraction side effects; migrate MCP and Worker. | Removes duplicated composition and lifecycle side-effect drift. | ready |
-| B2 | Remove dead/false abstractions (`BaseConnector`, possibly reduce `BaseStorage`) after caller analysis, or migrate real connectors to one canonical contract. | Single canonical implementation; deletion over accumulation. | ready |
+| B2 | Remove dead/false abstractions (`BaseConnector`, possibly reduce `BaseStorage`) after caller analysis, or migrate real connectors to one canonical contract. | Completed in round 7 (ADR-0008): both deleted; canonical `BaseMemoryConnector` pinned by architecture test. | done |
 | B3 | Normalize connector entry points around one registry/validation path; decide whether `supermem connect` or `memory_connect` is the canonical CLI. | Two parallel user-facing connector implementations. | pending-decision |
 | B4 | Separate benchmark-owned BM-0 memory implementation from production package naming/location or explicitly document it as a benchmark component. | Avoids two production-looking memory implementations. | pending-decision |
 | B5 | Introduce explicit settings objects passed through composition roots instead of import-time module constants, starting with vector/embedding configuration. | Removes frozen environment bugs and hidden global coupling. This is a larger migration. | ready |
