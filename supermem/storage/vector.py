@@ -1,10 +1,11 @@
 """ChromaManager — legacy ChromaDB vector store (optional tier 3).
 
 Only active when SUPERMEM_VECTOR=true. Degrades gracefully when chromadb
-is not installed or the flag is off. Embedding-provider selection and the
-pluggable-backend factory live in supermem.storage.vector_factory; prefer
-``create_vector_manager()`` at construction sites so SUPERMEM_VECTOR_BACKEND
-is honored.
+is not installed or the flag is off. Embedding-provider selection lives in
+supermem.storage.embedding; backend selection lives in
+supermem.storage.vector_factory. Construction
+sites should use ``create_vector_manager()`` so SUPERMEM_VECTOR_BACKEND is
+honored.
 """
 
 from __future__ import annotations
@@ -19,9 +20,7 @@ from supermem.config import (
     embedding_provider_from_env,
 )
 from supermem.logging import get_logger
-from supermem.storage.vector_factory import (
-    UnavailableVectorManager,
-    create_vector_manager,
+from supermem.storage.embedding import (
     format_identity,
     get_embedder,
     identity_matches,
@@ -30,14 +29,7 @@ from supermem.storage.vector_factory import (
 
 log = get_logger(__name__)
 
-__all__ = [
-    "ChromaManager",
-    "UnavailableVectorManager",
-    "create_vector_manager",
-    "format_identity",
-    "get_embedder",
-    "parse_stored_identity",
-]
+__all__ = ["ChromaManager", "resolve_embedder"]
 
 # Collection metadata key under which the producing embedder's identity is
 # persisted (canonical JSON string). Collections predating this key report

@@ -43,3 +43,31 @@ def test_core_model_contract_does_not_import_provider_implementations() -> None:
         module == "supermem.model" or module.startswith("supermem.model.")
         for module in _imported_modules(core_contract)
     )
+
+
+def test_vector_backends_do_not_import_their_selection_factory() -> None:
+    backend_modules = [
+        REPO_ROOT / "supermem/storage/vector.py",
+        REPO_ROOT / "supermem/storage/vector_sqlite.py",
+    ]
+
+    for backend_module in backend_modules:
+        assert not any(
+            module == "supermem.storage.vector_factory"
+            or module.startswith("supermem.storage.vector_factory.")
+            for module in _imported_modules(backend_module)
+        ), backend_module
+
+
+def test_embedding_ownership_does_not_depend_on_backends_or_factory() -> None:
+    embedding_module = REPO_ROOT / "supermem/storage/embedding.py"
+    forbidden = {
+        "supermem.storage.vector",
+        "supermem.storage.vector_sqlite",
+        "supermem.storage.vector_factory",
+    }
+
+    assert not any(
+        module in forbidden or any(module.startswith(f"{name}.") for name in forbidden)
+        for module in _imported_modules(embedding_module)
+    )

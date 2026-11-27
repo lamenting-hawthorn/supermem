@@ -738,7 +738,7 @@ async def _startup() -> None:
     """
     from supermem.storage.database import DatabaseManager
     from supermem.storage.graph import KuzuGraphManager
-    from supermem.storage.vector import create_vector_manager
+    from supermem.storage.vector_factory import create_vector_manager
     from supermem.retrieval.hybrid import HybridRetriever
     from supermem.capture.session import SessionManager
     from supermem.capture.compressor import MemoryCompressor

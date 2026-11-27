@@ -19,7 +19,7 @@ from supermem.indexer.vault import VaultIndexer
 from supermem.logging import get_logger
 from supermem.retrieval.hybrid import HybridRetriever
 from supermem.storage.database import DatabaseManager
-from supermem.storage.vector import create_vector_manager
+from supermem.storage.vector_factory import create_vector_manager
 
 from benchmarks.adapters.supermem_fts import SupermemFtsAdapter
 from benchmarks.harness_types import CitedResult

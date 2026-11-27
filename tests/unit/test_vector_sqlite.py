@@ -64,6 +64,18 @@ def make_manager(path: Path, dim: int = DIM) -> SqliteVecManager:
     )
 
 
+def test_default_path_reads_mutable_config_at_construction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import supermem.config as config
+
+    configured = tmp_path / "configured-vectors.db"
+    monkeypatch.setattr(config, "SUPERMEM_VECTORS_PATH", configured)
+    monkeypatch.setattr(vector_sqlite_mod, "SUPERMEM_VECTOR", False)
+
+    assert SqliteVecManager()._path == configured
+
+
 @pytest.fixture
 def enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(vector_sqlite_mod, "SUPERMEM_VECTOR", True)
@@ -113,9 +125,9 @@ def test_disabled_flag_never_resolves_embedder(
 )
 def test_no_provider_reports_unavailable(tmp_path: Path) -> None:
     """No injected embedder + no fastembed + no endpoint → honest unavailability."""
-    import supermem.storage.vector_factory as factory
+    import supermem.storage.embedding as embedding
 
-    assert factory.get_embedder("", "") is None
+    assert embedding.get_embedder("", "") is None
     mgr = SqliteVecManager(db_path=tmp_path / "vectors.db")
     mgr.init()
     assert mgr.available is False

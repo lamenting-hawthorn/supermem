@@ -12,12 +12,8 @@ import supermem.storage.vector as vector_mod
 import supermem.storage.vector_factory as factory
 import supermem.storage.vector_sqlite as vector_sqlite
 from supermem.config import DEFAULT_FASTEMBED_MODEL
-from supermem.storage.vector import (
-    ChromaManager,
-    format_identity,
-    parse_stored_identity,
-    resolve_embedder,
-)
+from supermem.storage.embedding import format_identity, parse_stored_identity
+from supermem.storage.vector import ChromaManager, resolve_embedder
 
 try:
     import chromadb  # noqa: F401
@@ -139,6 +135,23 @@ def test_env_base_url_accessor(monkeypatch: pytest.MonkeyPatch) -> None:
     assert config.embedding_base_url_from_env() == "http://localhost:8080/v1"
     monkeypatch.delenv("SUPERMEM_EMBEDDING_BASE_URL")
     assert config.embedding_base_url_from_env() == ""
+
+
+def test_get_embedder_uses_live_endpoint_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import supermem.storage.embedding as embedding
+
+    monkeypatch.setenv("SUPERMEM_EMBEDDING_PROVIDER", "local-endpoint")
+    monkeypatch.setenv("SUPERMEM_EMBEDDING_BASE_URL", "http://embedding.test/v1")
+    monkeypatch.setenv("SUPERMEM_EMBEDDING_MODEL", "test-embedding-model")
+
+    resolved = embedding.get_embedder()
+
+    assert resolved is not None
+    identity, embed_fn = resolved
+    assert identity == {"provider": "local-endpoint", "model": "test-embedding-model"}
+    assert embed_fn._base_url == "http://embedding.test/v1"
 
 
 # ── Vector backend parsing ───────────────────────────────────────────────────

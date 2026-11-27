@@ -31,7 +31,7 @@ from typing import Any, Callable, Iterator
 
 from supermem.config import SUPERMEM_VECTOR, SUPERMEM_VECTOR_MAX_DISTANCE
 from supermem.logging import get_logger
-from supermem.storage.vector_factory import (
+from supermem.storage.embedding import (
     format_identity,
     get_embedder,
     identity_matches,
@@ -42,6 +42,13 @@ log = get_logger(__name__)
 
 _IDENTITY_KEY = "embedding_identity"
 _DIM_KEY = "embedding_dim"
+
+
+def _default_vectors_db_path() -> Path:
+    """vectors.db lives beside the main supermem.db (single backup dir)."""
+    from supermem.config import SUPERMEM_VECTORS_PATH
+
+    return Path(SUPERMEM_VECTORS_PATH)
 
 
 def _extension_loadable_path() -> str:
@@ -82,9 +89,9 @@ class SqliteVecManager:
         *,
         embedder: tuple[dict[str, Any], Any] | None = None,
     ):
-        from supermem.storage.vector_factory import default_vectors_db_path
-
-        self._path = Path(db_path) if db_path is not None else default_vectors_db_path()
+        self._path = (
+            Path(db_path) if db_path is not None else _default_vectors_db_path()
+        )
         if embedder is not None:
             identity, fn = embedder
             self._active_identity: dict[str, Any] | None = dict(identity)

@@ -50,7 +50,8 @@ from supermem.logging import get_logger
 from supermem.retrieval.hybrid import HybridRetriever
 from supermem.storage.database import DatabaseManager
 from supermem.storage.graph import KuzuGraphManager
-from supermem.storage.vector import ChromaManager, create_vector_manager
+from supermem.storage.vector import ChromaManager
+from supermem.storage.vector_factory import create_vector_manager
 
 log = get_logger(__name__)
 
