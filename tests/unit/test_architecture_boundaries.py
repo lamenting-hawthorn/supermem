@@ -241,3 +241,28 @@ def test_core_has_no_parallel_storage_abstraction() -> None:
 
     assert "BaseConnector" not in core.__all__
     assert "BaseStorage" not in core.__all__
+
+
+def test_servers_use_canonical_memory_composition() -> None:
+    """MCP server and Worker must not re-implement store wiring.
+
+    open_memory_stores owns construction order, degradation policy, and the
+    HybridRetriever wiring; composition roots destructure the result.
+    """
+    for relative in ("mcp_server/server.py", "worker/app.py"):
+        source = (REPO_ROOT / relative).read_text()
+        assert "open_memory_stores" in source, relative
+        tree = ast.parse(source, filename=relative)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = (
+                    func.id
+                    if isinstance(func, ast.Name)
+                    else func.attr if isinstance(func, ast.Attribute) else ""
+                )
+                assert name not in {
+                    "DatabaseManager",
+                    "create_vector_manager",
+                    "HybridRetriever",
+                }, f"{relative}:{node.lineno} constructs {name} directly"

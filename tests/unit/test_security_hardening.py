@@ -34,6 +34,7 @@ from memory_connectors.nuclino.parser import NuclinoParser
 from supermem.core.retriever import RetrievalResult
 from supermem.local_cited_memory import LocalCitedMemory, RetrievalQueryV1
 from supermem.retrieval.hybrid import HybridRetriever
+from supermem.composition import MemoryStores
 from supermem.storage.database import DatabaseManager
 import worker.app as worker_app
 
@@ -392,6 +393,11 @@ async def test_worker_observation_listing_excludes_retracted_rows(
     )
     monkeypatch.setattr(worker_app, "_db", database)
     monkeypatch.setattr(worker_app, "_vector", None)
+    monkeypatch.setattr(
+        worker_app,
+        "_stores",
+        MemoryStores(db=database, graph=None, vector=None, retriever=None),
+    )
     monkeypatch.setattr(worker_app, "SUPERMEM_API_KEY", "configured-secret")
     auth = {"Authorization": "Bearer configured-secret"}
 

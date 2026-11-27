@@ -18,12 +18,13 @@ end with migrated callers, deleted superseded code where safe, verification, and
 | A7 | Centralize MCP transport and reranker environment access in `supermem.config`. | Completed in round 6 (ADR-0007) for the whole supermem package plus MCP transport; scan enforced with documented exceptions. | done |
 | A8 | Add enforceable architecture checks for import cycles, forbidden private database access outside storage, and direct environment access outside approved modules. | Prevents reintroduction of eliminated entropy. | ready |
 | A9 | Reconcile `compare_runner` case loading with the frozen bm0-local dataset (`id` vs `query_id` drift) or regenerate the dataset. | Benchmark harness is currently broken independently of production code; discovered in round 5. | ready |
+| A10 | Resolve 73 pre-existing ruff violations in `memory_connectors/` and add the package to CI lint coverage. | Lint enforcement gap lets dead imports and drift accumulate; worker/benchmarks added to CI in round 8, connectors still excluded. | ready |
 
 ## Next high-value rounds
 
 | ID | Task | Why | Status |
 | --- | --- | --- | --- |
-| B1 | Extract shared application composition/service for database+graph+vector+retriever startup and retraction side effects; migrate MCP and Worker. | Removes duplicated composition and lifecycle side-effect drift. | ready |
+| B1 | Extract shared application composition/service for database+graph+vector+retriever startup and retraction side effects; migrate MCP and Worker. | Completed in round 8 (ADR-0009): `supermem/composition.py` owns wiring, degradation, retraction, close. | done |
 | B2 | Remove dead/false abstractions (`BaseConnector`, possibly reduce `BaseStorage`) after caller analysis, or migrate real connectors to one canonical contract. | Completed in round 7 (ADR-0008): both deleted; canonical `BaseMemoryConnector` pinned by architecture test. | done |
 | B3 | Normalize connector entry points around one registry/validation path; decide whether `supermem connect` or `memory_connect` is the canonical CLI. | Two parallel user-facing connector implementations. | pending-decision |
 | B4 | Separate benchmark-owned BM-0 memory implementation from production package naming/location or explicitly document it as a benchmark component. | Avoids two production-looking memory implementations. | pending-decision |

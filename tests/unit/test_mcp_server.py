@@ -370,18 +370,18 @@ class TestRetractObservationTool:
 
     @pytest.mark.asyncio
     async def test_retract_success(self, monkeypatch):
-        mock_db = AsyncMock()
-        mock_db.retract_observation.return_value = True
-        mock_chroma = AsyncMock()
-        monkeypatch.setattr(srv._ctx, "db", mock_db)
-        monkeypatch.setattr(srv._ctx, "vector", mock_chroma)
+        # The tool delegates cross-store retraction to the composition object;
+        # coordination semantics are pinned in tests/unit/test_composition.py.
+        mock_stores = AsyncMock()
+        mock_stores.retract_observation.return_value = True
+        monkeypatch.setattr(srv._ctx, "db", AsyncMock())  # passes the guard
+        monkeypatch.setattr(srv._ctx, "stores", mock_stores)
         result = await srv.retract_observation.fn(
             obs_id=42, reason="stale", ctx=_stdio_context()
         )
         data = json.loads(result)
         assert data["retracted"] is True
-        mock_db.retract_observation.assert_awaited_once_with(42, reason="stale")
-        mock_chroma.delete_obs.assert_awaited_once_with(42)
+        mock_stores.retract_observation.assert_awaited_once_with(42, reason="stale")
 
     @pytest.mark.asyncio
     async def test_retract_no_db(self, monkeypatch):

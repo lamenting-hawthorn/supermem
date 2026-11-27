@@ -69,3 +69,12 @@ Local static inspection plus local unit/integration tests. No external service, 
 - Anti-regression: architecture tests pin the single canonical connector contract (every connector subclasses `BaseMemoryConnector`, parallel core abstractions cannot reappear).
 - Updated CONTRIBUTING.md's stale core/ABC and vector-tier descriptions.
 - Targeted verification: architecture/database/full-query suites pass; black, ruff, and mypy passed. Final full-suite verification: 520 passed, 7 skipped; the only warnings are the pre-existing Pydantic/FastAPI deprecations.
+### Round 8 — canonical memory-store composition
+
+- Caller analysis showed MCP and Worker each wired db+graph+vector+retriever by hand with drifted degradation policy (Worker crashed on vector init failure despite its health check defending against None) and duplicated retraction coordination.
+- Added `supermem/composition.py`: `open_memory_stores()` owns construction order and degradation; `MemoryStores` owns cross-store retraction and close. Both servers migrated to destructure the composition; retraction and shutdown delegate.
+- Removed the vestigial `memory_path` parameter from `HybridRetriever` (explicitly discarded since the tier-4 removal; internal and undocumented).
+- Intentional edge-case behaviour change: Worker now degrades on graph/vector init failure instead of crashing at startup, matching its own health-check shape.
+- Anti-regression: architecture test forbids direct `DatabaseManager`/`create_vector_manager`/`HybridRetriever` construction in both servers. CI lint extended to `worker/` and `benchmarks/` after the round surfaced a dead import through the lint gap; connector lint debt recorded as A10.
+- Migration hazard caught and fixed: the worker startup migration initially half-applied because the retraction pattern differed; verified no partial state remained before proceeding. Two tests mocking the old internal structure were migrated to the delegation contract.
+- Targeted verification: composition/architecture/MCP/security/primary-process suites pass; black, ruff, and mypy passed. Final full-suite verification: 526 passed, 7 skipped; the only warnings are the pre-existing Pydantic/FastAPI deprecations.

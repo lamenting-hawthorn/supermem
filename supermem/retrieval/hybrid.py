@@ -71,7 +71,6 @@ class HybridRetriever:
         db: "DatabaseManager",
         graph: "KuzuGraphManager",
         vector: VectorStore | None = None,
-        memory_path: str | None = None,
     ) -> None:
         from supermem.retrieval.fts import FTSRetriever
         from supermem.retrieval.graph import GraphRetriever
@@ -81,7 +80,6 @@ class HybridRetriever:
         self._fts = FTSRetriever(db)
         self._graph_retriever = GraphRetriever(db, graph)
         self._vector = VectorRetriever(vector)
-        del memory_path
 
     # ── Main entry point ──────────────────────────────────────────────────────
 

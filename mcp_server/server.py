@@ -69,6 +69,7 @@ log = get_logger(__name__)
 
 @dataclasses.dataclass
 class ServerContext:
+    stores: Any = None  # MemoryStores
     db: Any = None  # DatabaseManager
     graph: Any = None  # KuzuGraphManager
     vector: Any = None  # VectorStore
@@ -716,14 +717,7 @@ async def retract_observation(
     if _ctx.db is None:
         return json.dumps({"error": "Database not initialised", "retracted": False})
     try:
-        retracted = await _ctx.db.retract_observation(obs_id, reason=reason or None)
-        if retracted and _ctx.vector is not None:
-            try:
-                await _ctx.vector.delete_obs(obs_id)
-            except Exception as exc:
-                log.warning(
-                    "retract_vector_delete_failed", obs_id=obs_id, error=str(exc)
-                )
+        retracted = await _ctx.stores.retract_observation(obs_id, reason=reason or None)
         return json.dumps({"obs_id": obs_id, "retracted": retracted}, indent=2)
     except Exception as exc:
         log.warning("retract_observation_error", obs_id=obs_id, error=str(exc))
@@ -740,41 +734,19 @@ async def _startup() -> None:
     the server is non-functional. Non-critical failures (graph, vector, vault
     indexer) are logged and the server continues in degraded mode.
     """
-    from supermem.storage.database import DatabaseManager
-    from supermem.storage.graph import KuzuGraphManager
-    from supermem.storage.vector_factory import create_vector_manager
-    from supermem.retrieval.hybrid import HybridRetriever
+    from supermem.composition import open_memory_stores
     from supermem.capture.session import SessionManager
     from supermem.capture.compressor import MemoryCompressor
     from supermem.capture.observation import ObservationCapture
     from supermem.indexer.vault import VaultIndexer
 
-    # ── Critical: database must succeed ──────────────────────────────────────
-    _ctx.db = DatabaseManager()
-    await _ctx.db.init()  # raises StorageError on failure
-
-    # ── Non-critical: graph + vector (degrade gracefully if unavailable) ─────
-    # KuzuGraphManager.init() handles "kuzu not installed" internally (available=False).
-    # We only catch unexpected init errors so the server keeps running.
-    _ctx.graph = KuzuGraphManager()
-    try:
-        _ctx.graph.init()
-    except Exception as exc:
-        log.warning("graph_init_failed", error=str(exc))
-
-    _ctx.vector = create_vector_manager()
-    try:
-        _ctx.vector.init()
-    except Exception as exc:
-        log.warning("vector_init_failed", error=str(exc))
-        _ctx.vector = None
-
-    _ctx.retriever = HybridRetriever(
-        db=_ctx.db,
-        graph=_ctx.graph,
-        vector=_ctx.vector,
-        memory_path=str(SUPERMEM_VAULT_PATH),
-    )
+    # Canonical store wiring: database failure is critical and propagates;
+    # graph/vector degradation policy is owned by the composition module.
+    _ctx.stores = await open_memory_stores()
+    _ctx.db = _ctx.stores.db
+    _ctx.graph = _ctx.stores.graph
+    _ctx.vector = _ctx.stores.vector
+    _ctx.retriever = _ctx.stores.retriever
 
     # ── Non-critical: model client (optional, for compression/summaries) ─────
     try:
@@ -817,9 +789,9 @@ async def _shutdown() -> None:
             await _ctx.session_mgr.end(_ctx.session_id, _ctx.model_client)
         except Exception as exc:
             log.warning("shutdown_session_error", error=str(exc))
-    if _ctx.db is not None:
+    if _ctx.stores is not None:
         try:
-            await _ctx.db.close()
+            await _ctx.stores.close()
         except Exception:
             pass
     log.info("supermem_server_stopped")

@@ -50,13 +50,14 @@ from supermem.logging import get_logger
 from supermem.retrieval.hybrid import HybridRetriever
 from supermem.storage.database import DatabaseManager
 from supermem.storage.graph import KuzuGraphManager
+from supermem.composition import MemoryStores, open_memory_stores
 from supermem.core.vector_store import VectorStore
-from supermem.storage.vector_factory import create_vector_manager
 
 log = get_logger(__name__)
 
 # ── Shared state ──────────────────────────────────────────────────────────────
 
+_stores: MemoryStores | None = None
 _db: DatabaseManager | None = None
 _graph: KuzuGraphManager | None = None
 _vector: VectorStore | None = None
@@ -71,21 +72,19 @@ _STATIC_DIR = Path(__file__).parent / "static"
 
 @app.on_event("startup")
 async def _startup() -> None:
-    global _db, _graph, _vector, _retriever
-    _db = DatabaseManager()
-    await _db.init()
-    _graph = KuzuGraphManager()
-    _graph.init()
-    _vector = create_vector_manager()
-    _vector.init()
-    _retriever = HybridRetriever(db=_db, graph=_graph, vector=_vector)
+    global _stores, _db, _graph, _vector, _retriever
+    _stores = await open_memory_stores()
+    _db = _stores.db
+    _graph = _stores.graph
+    _vector = _stores.vector
+    _retriever = _stores.retriever
     log.info("worker_started", port=SUPERMEM_WORKER_PORT)
 
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
-    if _db:
-        await _db.close()
+    if _stores:
+        await _stores.close()
     log.info("worker_stopped")
 
 
@@ -278,18 +277,13 @@ async def retract_observation_endpoint(
     body: RetractionRequest | None = None,
     _: None = Depends(_require_auth),
 ) -> JSONResponse:
-    if not _db:
+    if not _stores:
         raise HTTPException(503, "Database not available")
-    retracted = await _db.retract_observation(
+    retracted = await _stores.retract_observation(
         obs_id, reason=(body.reason if body else None)
     )
     if not retracted:
         raise HTTPException(404, "Observation not found")
-    if _vector is not None:
-        try:
-            await _vector.delete_obs(obs_id)
-        except Exception as exc:
-            log.warning("retract_vector_delete_failed", obs_id=obs_id, error=str(exc))
     return JSONResponse({"obs_id": obs_id, "retracted": True})
 
 

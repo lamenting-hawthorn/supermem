@@ -30,7 +30,7 @@ jobs:
       # Ruff and mypy are invoked via pinned uvx tools instead of `uv run`
       # because they are CI tools, not runtime package dependencies.
       - name: Ruff lint
-        run: uvx --from ruff==0.15.12 ruff check supermem/ agent/ mcp_server/ --output-format=github
+        run: uvx --from ruff==0.15.12 ruff check supermem/ agent/ mcp_server/ worker/ benchmarks/ --output-format=github
 
       - name: Check formatting (black)
         run: uv run black --check .
