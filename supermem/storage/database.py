@@ -180,6 +180,46 @@ class DatabaseManager(BaseStorage):
         except Exception as exc:
             raise StorageError(f"set_validity_window failed: {exc}") from exc
 
+    async def expire_observation(self, obs_id: int, expires_at: float) -> bool:
+        """Force an observation's expiry timestamp.
+
+        Completes the lifecycle-administration family alongside retraction,
+        archiving, and validity windows: retrieval visibility treats the row
+        as expired once ``expires_at`` is in the past. Returns False if no
+        observation with that id exists.
+        """
+        conn = await self._ensure_init()
+        try:
+            async with conn.execute(
+                "UPDATE observations SET expires_at = ? WHERE id = ?",
+                (expires_at, obs_id),
+            ) as cur:
+                updated = cur.rowcount > 0
+            await conn.commit()
+            return updated
+        except Exception as exc:
+            raise StorageError(f"expire_observation failed: {exc}") from exc
+
+    async def set_observed_at_for_source(
+        self, source_id: str, observed_at: float
+    ) -> int:
+        """Backdate the observed-at timestamp for every observation of a source.
+
+        Used when imported historical content carries its own observation time
+        that is only known after ingestion. Returns the number of rows updated.
+        """
+        conn = await self._ensure_init()
+        try:
+            async with conn.execute(
+                "UPDATE observations SET observed_at = ? WHERE source_id = ?",
+                (observed_at, source_id),
+            ) as cur:
+                updated = cur.rowcount
+            await conn.commit()
+            return updated
+        except Exception as exc:
+            raise StorageError(f"set_observed_at_for_source failed: {exc}") from exc
+
     async def maybe_purge_expired(self, throttle_seconds: int = 300) -> int:
         """Delete expired observations, at most once per throttle window.
 
@@ -719,6 +759,29 @@ class DatabaseManager(BaseStorage):
         except Exception as exc:
             raise StorageError(f"list_active_observations failed: {exc}") from exc
 
+    async def find_active_observation_by_content(self, substring: str) -> dict | None:
+        """Oldest status-active observation whose content contains substring.
+
+        Management-style semantics: ``status = 'active'`` only — expiry and
+        validity windows are not applied, matching ``list_active_observations``.
+        Returns ``{"id": ..., "source_id": ...}`` or None when nothing matches.
+        """
+        conn = await self._ensure_init()
+        try:
+            async with conn.execute(
+                "SELECT id, source_id FROM observations "
+                "WHERE status = 'active' AND instr(content, ?) > 0 ORDER BY id LIMIT 1",
+                (substring,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return None
+            return {"id": row[0], "source_id": row[1]}
+        except Exception as exc:
+            raise StorageError(
+                f"find_active_observation_by_content failed: {exc}"
+            ) from exc
+
     async def get_observations(self, ids: list[int]) -> list[dict]:
         """Batch fetch full observation records by IDs."""
         if not ids:
@@ -811,6 +874,31 @@ class DatabaseManager(BaseStorage):
             await conn.commit()
         except Exception as exc:
             raise StorageError(f"upsert_entity failed: {exc}") from exc
+
+    async def list_entity_metadata(self) -> list[dict]:
+        """Return all entity-metadata rows as dicts, ordered by name."""
+        conn = await self._ensure_init()
+        try:
+            async with conn.execute(
+                "SELECT * FROM entity_metadata ORDER BY name"
+            ) as cur:
+                rows = await cur.fetchall()
+            return [dict(row) for row in rows]
+        except Exception as exc:
+            raise StorageError(f"list_entity_metadata failed: {exc}") from exc
+
+    async def delete_entity(self, name: str) -> bool:
+        """Delete an entity-metadata row by name. Returns False when absent."""
+        conn = await self._ensure_init()
+        try:
+            async with conn.execute(
+                "DELETE FROM entity_metadata WHERE name = ?", (name,)
+            ) as cur:
+                deleted = cur.rowcount > 0
+            await conn.commit()
+            return deleted
+        except Exception as exc:
+            raise StorageError(f"delete_entity failed: {exc}") from exc
 
     async def entities_for_obs_ids(self, obs_ids: list[int]) -> list[str]:
         """Look up entity names that appear in observations — for graph expansion seed."""

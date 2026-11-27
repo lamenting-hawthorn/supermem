@@ -17,6 +17,7 @@ end with migrated callers, deleted superseded code where safe, verification, and
 | A6 | Route hook retrieval/writes through database-owned lifecycle-aware operations or delete the hooks if they are unsupported. | Hooks currently bypass active/retracted/expired filtering and duplicate schema logic. | ready |
 | A7 | Centralize MCP transport and reranker environment access in `supermem.config`. | Config is intended as authoritative but bypassed. | ready |
 | A8 | Add enforceable architecture checks for import cycles, forbidden private database access outside storage, and direct environment access outside approved modules. | Prevents reintroduction of eliminated entropy. | ready |
+| A9 | Reconcile `compare_runner` case loading with the frozen bm0-local dataset (`id` vs `query_id` drift) or regenerate the dataset. | Benchmark harness is currently broken independently of production code; discovered in round 5. | ready |
 
 ## Next high-value rounds
 

@@ -115,3 +115,36 @@ def test_core_vector_contract_does_not_import_storage_implementations() -> None:
         module == "supermem.storage" or module.startswith("supermem.storage.")
         for module in _imported_modules(core_contract)
     )
+
+
+def _external_private_method_accesses(path: Path, method: str) -> list[int]:
+    tree = ast.parse(path.read_text(), filename=str(path))
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == method:
+            if isinstance(node.value, ast.Name) and node.value.id == "self":
+                continue
+            lines.append(node.lineno)
+    return lines
+
+
+def test_database_ensure_init_is_not_accessed_outside_storage_owner() -> None:
+    production_roots = [
+        "agent",
+        "benchmarks",
+        "mcp_server",
+        "memory_connectors",
+        "supermem",
+        "worker",
+    ]
+    offenders: list[str] = []
+    production_files = [
+        path for root in production_roots for path in (REPO_ROOT / root).rglob("*.py")
+    ]
+    for path in production_files:
+        if path == REPO_ROOT / "supermem/storage/database.py":
+            continue
+        for line in _external_private_method_accesses(path, "_ensure_init"):
+            offenders.append(f"{path.relative_to(REPO_ROOT)}:{line}")
+
+    assert offenders == []

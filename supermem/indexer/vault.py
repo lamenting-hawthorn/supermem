@@ -172,27 +172,18 @@ class VaultIndexer:
     async def _reconcile_deleted(self) -> None:
         """Remove stale store state for entity_metadata rows whose file is gone."""
         try:
-            conn = await self._db._ensure_init()
-            async with conn.execute(
-                "SELECT name, file_path FROM entity_metadata"
-            ) as cur:
-                rows = await cur.fetchall()
+            rows = await self._db.list_entity_metadata()
         except Exception as exc:
             log.warning("vault_reconcile_query_failed", error=str(exc))
             return
-        for name, file_path in rows:
-            if not Path(file_path).exists():
-                await self.on_deleted(Path(file_path), entity_name=name)
+        for row in rows:
+            if not Path(row["file_path"]).exists():
+                await self.on_deleted(Path(row["file_path"]), entity_name=row["name"])
 
     async def _remove_entity_metadata(self, entity_name: str) -> None:
-        """Delete an entity_metadata row by name. Uses the live connection since
-        DatabaseManager exposes no public delete method for entity_metadata."""
+        """Delete an entity_metadata row by name through the storage owner."""
         try:
-            conn = await self._db._ensure_init()
-            await conn.execute(
-                "DELETE FROM entity_metadata WHERE name = ?", (entity_name,)
-            )
-            await conn.commit()
+            await self._db.delete_entity(entity_name)
         except Exception as exc:
             log.warning(
                 "vault_entity_metadata_delete_failed",

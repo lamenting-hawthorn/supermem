@@ -662,3 +662,81 @@ async def test_management_views_include_status_active_rows_outside_retrieval_win
 
     rows = await db.list_active_observations(session_id=session_id, limit=10, offset=0)
     assert {row["id"] for row in rows} == {future_id, expired_id}
+
+
+# ── Entity metadata ownership round-trip ─────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_list_and_delete_entity_metadata_round_trip(
+    db: DatabaseManager,
+) -> None:
+    await db.upsert_entity("Alpha", "/vault/Alpha.md", wikilink_count=2)
+    await db.upsert_entity("Beta", "/vault/Beta.md")
+
+    rows = await db.list_entity_metadata()
+    names = {row["name"] for row in rows}
+    assert {"Alpha", "Beta"} <= names
+    alpha = next(row for row in rows if row["name"] == "Alpha")
+    assert alpha["file_path"] == "/vault/Alpha.md"
+
+    assert await db.delete_entity("Alpha") is True
+    rows = await db.list_entity_metadata()
+    assert "Alpha" not in {row["name"] for row in rows}
+    # Idempotent: deleting a missing row reports False and does not raise.
+    assert await db.delete_entity("Alpha") is False
+
+
+# ── Lifecycle/temporal metadata administration ───────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_expire_observation_sets_expiry_and_reports_existence(
+    db: DatabaseManager,
+) -> None:
+    obs_id = await db.write_observation("expire target fact")
+    assert await db.expire_observation(obs_id, 1.0) is True
+    assert await db.expire_observation(999999, 1.0) is False
+    # Expired rows are invisible to retrieval-active listing internals:
+    active = await db.active_obs_ids([obs_id])
+    assert active == []
+
+
+@pytest.mark.asyncio
+async def test_set_observed_at_for_source_updates_matching_rows(
+    db: DatabaseManager,
+) -> None:
+    first = await db.write_observation("sourced one", source_id="entities/x")
+    second = await db.write_observation("sourced two", source_id="entities/x")
+    other = await db.write_observation("other source", source_id="entities/y")
+
+    updated = await db.set_observed_at_for_source("entities/x", 1234.5)
+    assert updated == 2
+
+    rows = await db.get_observations([first, second, other])
+    by_id = {row["id"]: row for row in rows}
+    assert by_id[first]["observed_at"] == pytest.approx(1234.5)
+    assert by_id[second]["observed_at"] == pytest.approx(1234.5)
+    assert by_id[other]["observed_at"] != pytest.approx(1234.5)
+
+
+@pytest.mark.asyncio
+async def test_find_active_observation_by_content_matches_substring_status_only(
+    db: DatabaseManager,
+) -> None:
+    target = await db.write_observation(
+        "alpha needle beta", source_id="entities/target"
+    )
+    await db.write_observation("unrelated content")
+    retracted = await db.write_observation(
+        "needle in retracted", source_id="entities/gone"
+    )
+    await db.retract_observation(retracted, reason="test")
+
+    found = await db.find_active_observation_by_content("needle")
+    assert found is not None
+    # Oldest active match is returned; the retracted row never matches.
+    assert found["id"] == target
+    assert found["source_id"] == "entities/target"
+
+    assert await db.find_active_observation_by_content("no-such-text") is None
