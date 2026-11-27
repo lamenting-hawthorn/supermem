@@ -740,3 +740,93 @@ async def test_find_active_observation_by_content_matches_substring_status_only(
     assert found["source_id"] == "entities/target"
 
     assert await db.find_active_observation_by_content("no-such-text") is None
+
+
+# ── Scored FTS and first-class lifecycle filtering ────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_fts_search_scored_returns_positive_scores_ordered_descending(
+    db: DatabaseManager,
+) -> None:
+    first = await db.write_observation("zzqalpha ranking document one")
+    second = await db.write_observation("zzqalpha ranking document two")
+
+    scored = await db.fts_search_scored("zzqalpha ranking")
+
+    assert {obs_id for obs_id, _ in scored} == {first, second}
+    scores = [score for _obs_id, score in scored]
+    assert all(score >= 0.0 for score in scores)
+    assert scores == sorted(scores, reverse=True)
+
+
+@pytest.mark.asyncio
+async def test_fts_search_honors_bitemporal_and_lifecycle_filters(
+    db: DatabaseManager,
+) -> None:
+    now = time.time()
+    past = await db.write_observation(
+        "zzqbeta lifecycle past", observed_at=now - 200, confidence=0.9
+    )
+    future = await db.write_observation(
+        "zzqbeta lifecycle future", observed_at=now + 200, confidence=0.9
+    )
+    low_confidence = await db.write_observation(
+        "zzqbeta lifecycle uncertain", confidence=0.2
+    )
+    restricted = await db.write_observation(
+        "zzqbeta lifecycle restricted", sensitivity="restricted"
+    )
+    historical = await db.write_observation(
+        "zzqbeta lifecycle historical",
+        valid_from=now - 300,
+        valid_until=now - 200,
+    )
+
+    assert past in await db.fts_search("zzqbeta", as_of=now)
+    assert future not in await db.fts_search("zzqbeta", as_of=now)
+    assert low_confidence not in await db.fts_search("zzqbeta", min_confidence=0.5)
+    assert restricted not in await db.fts_search("zzqbeta", max_sensitivity="normal")
+    assert historical not in await db.fts_search("zzqbeta")
+    assert historical in await db.fts_search("zzqbeta", valid_at=now - 250)
+
+    with pytest.raises(ValueError, match="Unknown sensitivity level"):
+        await db.fts_search("zzqbeta", max_sensitivity="top-secret")
+
+
+@pytest.mark.asyncio
+async def test_active_obs_ids_honors_lifecycle_filters_and_preserves_order(
+    db: DatabaseManager,
+) -> None:
+    now = time.time()
+    public_high = await db.write_observation(
+        "zzqgamma public high", confidence=0.9, sensitivity="public"
+    )
+    restricted = await db.write_observation(
+        "zzqgamma restricted", confidence=0.9, sensitivity="restricted"
+    )
+    low_confidence = await db.write_observation(
+        "zzqgamma low", confidence=0.2, sensitivity="public"
+    )
+    future = await db.write_observation(
+        "zzqgamma future", confidence=0.9, observed_at=now + 100
+    )
+    historical = await db.write_observation(
+        "zzqgamma historical",
+        confidence=0.9,
+        valid_from=now - 300,
+        valid_until=now - 200,
+    )
+
+    ids = [future, restricted, low_confidence, public_high]
+    cutoff = time.time()
+    assert await db.active_obs_ids(
+        ids, as_of=cutoff, min_confidence=0.5, max_sensitivity="normal"
+    ) == [public_high]
+
+    ordered = await db.active_obs_ids([low_confidence, public_high, restricted])
+    assert ordered == [low_confidence, public_high, restricted]
+    assert await db.active_obs_ids([historical], valid_at=now - 250) == [historical]
+
+    with pytest.raises(ValueError, match="Unknown sensitivity level"):
+        await db.active_obs_ids([public_high], max_sensitivity="top-secret")

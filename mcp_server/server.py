@@ -52,7 +52,6 @@ from supermem.config import (  # noqa: E402
     SUPERMEM_API_KEY,
     SUPERMEM_DEFAULT_TIER_LIMIT,
     SUPERMEM_MAX_RETRIEVAL_TIER,
-    SUPERMEM_MIN_RESULTS,
     SUPERMEM_RATE_LIMIT,
     SUPERMEM_VAULT_PATH,
     mcp_host_from_env,
@@ -404,7 +403,6 @@ async def use_memory_agent(question: str, ctx: Context) -> str:
             result = await _ctx.retriever.search(
                 query=query,
                 tier_limit=_retrieval_tier_limit(ctx, SUPERMEM_DEFAULT_TIER_LIMIT),
-                min_results=SUPERMEM_MIN_RESULTS,
             )
 
             if result.obs_ids:
@@ -433,6 +431,11 @@ async def supermem_hybrid(
     query: str,
     tier_limit: int = SUPERMEM_MAX_RETRIEVAL_TIER,
     ctx: Context = None,  # type: ignore[assignment]
+    as_of: float | None = None,
+    valid_at: float | None = None,
+    min_confidence: float | None = None,
+    max_sensitivity: str | None = None,
+    search_mode: str = "hybrid",
 ) -> dict[str, Any]:
     """
     Hybrid memory search (RRF-fused tiers) with digest-verifiable citations.
@@ -445,6 +448,11 @@ async def supermem_hybrid(
     Args:
         query: Natural language search query.
         tier_limit: Maximum tier to try (1–3). Requests above 3 are capped.
+        as_of: Optional observation-time upper bound.
+        valid_at: Optional timestamp at which expiry/validity are evaluated.
+        min_confidence: Optional minimum observation confidence.
+        max_sensitivity: Optional maximum visible sensitivity level.
+        search_mode: hybrid, fts_only, vector_only, or fts_vector.
 
     Returns:
         Structured result (MCP ``structuredContent``): obs_ids, source_tier,
@@ -461,7 +469,13 @@ async def supermem_hybrid(
 
     try:
         result = await _ctx.retriever.search(
-            query=query, tier_limit=_retrieval_tier_limit(ctx, tier_limit)
+            query=query,
+            tier_limit=_retrieval_tier_limit(ctx, tier_limit),
+            as_of=as_of,
+            valid_at=valid_at,
+            min_confidence=min_confidence,
+            max_sensitivity=max_sensitivity,
+            search_mode=search_mode,
         )
         obs_list = (
             await _ctx.retriever.get_observations(result.obs_ids)

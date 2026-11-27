@@ -240,7 +240,6 @@ SUPERMEM_WORKER_HOST: str = os.getenv("SUPERMEM_WORKER_HOST", "127.0.0.1")
 
 # ── Retrieval ─────────────────────────────────────────────────────────────────
 
-SUPERMEM_MIN_RESULTS: int = int(os.getenv("SUPERMEM_MIN_RESULTS", "3"))
 # Supported retrieval is capped at tier 3; this setting can only narrow the
 # lifecycle-aware ladder further. Tier 4 agent retrieval has been removed.
 SUPERMEM_MAX_RETRIEVAL_TIER: int = int(os.getenv("SUPERMEM_MAX_RETRIEVAL_TIER", "3"))

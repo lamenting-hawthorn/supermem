@@ -474,7 +474,6 @@ async def test_remote_primary_tool_caps_retrieval_before_agent_tier(
     retriever.search.assert_awaited_once_with(
         query="fact",
         tier_limit=3,
-        min_results=primary_mcp.SUPERMEM_MIN_RESULTS,
     )
 
 
@@ -498,7 +497,6 @@ async def test_local_stdio_preserves_configured_retrieval_tier(
     retriever.search.assert_awaited_once_with(
         query="fact",
         tier_limit=3,
-        min_results=primary_mcp.SUPERMEM_MIN_RESULTS,
     )
 
 
@@ -520,7 +518,6 @@ async def test_remote_primary_tool_does_not_fall_through_to_agent(
     retriever.search.assert_awaited_once_with(
         query="unknown",
         tier_limit=3,
-        min_results=primary_mcp.SUPERMEM_MIN_RESULTS,
     )
 
 
@@ -538,7 +535,15 @@ async def test_remote_explicit_hybrid_tier_is_capped_before_agent(
     with _active_server_context(_http_request()) as ctx:
         await primary_mcp.supermem_hybrid.fn("unknown", 4, ctx)
 
-    retriever.search.assert_awaited_once_with(query="unknown", tier_limit=3)
+    retriever.search.assert_awaited_once_with(
+        query="unknown",
+        tier_limit=3,
+        as_of=None,
+        valid_at=None,
+        min_confidence=None,
+        max_sensitivity=None,
+        search_mode="hybrid",
+    )
 
 
 @pytest.mark.asyncio
@@ -556,7 +561,15 @@ async def test_stdio_explicit_hybrid_tier_is_also_capped_before_agent(
     with _active_server_context(None) as ctx:
         await primary_mcp.supermem_hybrid.fn("unknown", 4, ctx)
 
-    retriever.search.assert_awaited_once_with(query="unknown", tier_limit=3)
+    retriever.search.assert_awaited_once_with(
+        query="unknown",
+        tier_limit=3,
+        as_of=None,
+        valid_at=None,
+        min_confidence=None,
+        max_sensitivity=None,
+        search_mode="hybrid",
+    )
 
 
 @pytest.mark.asyncio
@@ -580,7 +593,6 @@ async def test_stdio_empty_retrieval_does_not_construct_an_agent(
     retriever.search.assert_awaited_once_with(
         query="unknown",
         tier_limit=3,
-        min_results=primary_mcp.SUPERMEM_MIN_RESULTS,
     )
 
 

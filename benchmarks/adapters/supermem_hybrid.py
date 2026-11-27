@@ -153,43 +153,24 @@ class SupermemHybridAdapter(SupermemFtsAdapter):
         )
         started = time.perf_counter()
         result = await self._hybrid.search(query, tier_limit=3, limit=k)
-        fused_ids = result.obs_ids[:k]
         latency_ms = (time.perf_counter() - started) * 1000.0
-        rows = await self._db.get_observations(fused_ids)
-        by_id = {row["id"]: row for row in rows}
-        results: list[CitedResult] = []
-        for rank, oid in enumerate(fused_ids, start=1):
-            row = by_id.get(oid)
-            if row is None:
-                continue
-            source_uri = f"{row['source_id']}.md" if row["source_id"] else ""
-            digest = ""
-            source_path = self._workspace / source_uri if source_uri else None
-            if source_path is not None and source_path.exists():
-                digest = hashlib_sha256(source_path)
-            results.append(
-                CitedResult(
-                    memory_id=str(oid),
-                    memory_revision=1,
-                    content=row["content"],
-                    source_uri=source_uri,
-                    source_revision=1,
-                    source_span=f"{source_uri or 'ad-hoc'}#whole",
-                    source_digest=digest,
-                    retrieval_tier=self.name,
-                    retrieval_score=round(1.0 / rank, 6),
-                    latency_ms=latency_ms / max(len(fused_ids), 1),
-                )
-            )
-        return results
+        return await self._cited_results(result.obs_ids[:k], latency_ms)
+
+    async def retrieve_with_bound(
+        self, query: str, k: int, as_of: float
+    ) -> list[CitedResult]:
+        """Temporal-bound hybrid retrieval enforced before top-k truncation."""
+        assert (
+            self._db is not None
+            and self._workspace is not None
+            and self._hybrid is not None
+        )
+        started = time.perf_counter()
+        result = await self._hybrid.search(query, tier_limit=3, limit=k, as_of=as_of)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        return await self._cited_results(result.obs_ids[:k], latency_ms)
 
     async def teardown(self) -> None:
         await super().teardown()
         self._vector = None
         self._hybrid = None
-
-
-def hashlib_sha256(path: Path) -> str:
-    import hashlib
-
-    return hashlib.sha256(path.read_bytes()).hexdigest()

@@ -137,9 +137,25 @@ class SupermemFtsAdapter(BaseBenchmarkAdapter):
         assert self._db is not None and self._workspace is not None
         started = time.perf_counter()
         ids = await self._db.fts_search(query, limit=k)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        return await self._cited_results(ids, latency_ms)
+
+    async def retrieve_with_bound(
+        self, query: str, k: int, as_of: float
+    ) -> list[CitedResult]:
+        """Temporal-bound retrieval with the bound enforced before top-k."""
+        assert self._db is not None and self._workspace is not None
+        started = time.perf_counter()
+        ids = await self._db.fts_search(query, limit=k, as_of=as_of)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        return await self._cited_results(ids, latency_ms)
+
+    async def _cited_results(
+        self, ids: list[int], latency_ms: float
+    ) -> list[CitedResult]:
+        assert self._db is not None and self._workspace is not None
         rows = await self._db.get_observations(ids)
         by_id = {row["id"]: row for row in rows}
-        latency_ms = (time.perf_counter() - started) * 1000.0
         results: list[CitedResult] = []
         for rank, oid in enumerate(ids, start=1):
             row = by_id.get(oid)
@@ -165,42 +181,6 @@ class SupermemFtsAdapter(BaseBenchmarkAdapter):
                 )
             )
         return results
-
-    async def retrieve_with_bound(
-        self, query: str, k: int, as_of: float
-    ) -> list[CitedResult]:
-        """Temporal-bound retrieval: effective time falls back to created_at."""
-        results = await self.retrieve(query, k=k)
-        # Every id in results already passed the retrieval active clause inside
-        # retrieve(), so the public batch fetch returns exactly the rows the
-        # raw per-id re-query used to see, temporal fields included.
-        int_ids: list[int] = []
-        for res in results:
-            try:
-                int_ids.append(int(res.memory_id))
-            except ValueError:
-                continue
-        rows = await self._db.get_observations(int_ids)
-        temporal = {row["id"]: row for row in rows}
-
-        kept: list[CitedResult] = []
-        for res in results:
-            try:
-                oid = int(res.memory_id)
-            except ValueError:
-                kept.append(res)
-                continue
-            row = temporal.get(oid)
-            if row is None:
-                continue
-            effective_time = (
-                row["observed_at"]
-                if row["observed_at"] is not None
-                else row["created_at"]
-            )
-            if effective_time is not None and effective_time <= as_of:
-                kept.append(res)
-        return kept
 
     async def teardown(self) -> None:
         if self._db is not None:

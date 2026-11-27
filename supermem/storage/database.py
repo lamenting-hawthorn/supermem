@@ -17,6 +17,23 @@ from supermem.privacy import PrivacyFilter
 
 log = get_logger(__name__)
 
+SENSITIVITY_LEVELS: tuple[str, ...] = (
+    "public",
+    "normal",
+    "sensitive",
+    "restricted",
+    "private",
+)
+
+
+def allowed_sensitivities(max_sensitivity: str) -> tuple[str, ...]:
+    """Return sensitivity levels visible at or below ``max_sensitivity``."""
+    try:
+        return SENSITIVITY_LEVELS[: SENSITIVITY_LEVELS.index(max_sensitivity) + 1]
+    except ValueError as exc:
+        raise ValueError(f"Unknown sensitivity level: {max_sensitivity!r}") from exc
+
+
 _SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -143,10 +160,11 @@ class DatabaseManager:
 
     @staticmethod
     def _active_clause(alias: str = "observations") -> str:
-        """WHERE fragment for rows that are active, unexpired, and effective now.
+        """WHERE fragment for rows active, unexpired, and effective at one time.
 
-        Binds two ``now`` parameters (unixepoch floats) in order:
-        one for the TTL check and one for the validity window.
+        Binds three timestamp parameters in order: TTL expiry, validity start,
+        and validity end. ``_lifecycle_filter_sql`` supplies the same
+        ``check_time`` for each parameter; existing callers pass current time.
         """
         return (
             f"{alias}.status = 'active'"
@@ -154,6 +172,32 @@ class DatabaseManager:
             f" AND ({alias}.valid_from IS NULL OR {alias}.valid_from <= ?)"
             f" AND ({alias}.valid_until IS NULL OR {alias}.valid_until > ?)"
         )
+
+    @staticmethod
+    def _lifecycle_filter_sql(
+        alias: str,
+        *,
+        as_of: float | None,
+        valid_at: float | None,
+        min_confidence: float | None,
+        max_sensitivity: str | None,
+    ) -> tuple[str, list[Any]]:
+        """Build lifecycle SQL and parameters for temporal/security filtering."""
+        check_time = valid_at if valid_at is not None else time.time()
+        sql = DatabaseManager._active_clause(alias)
+        params: list[Any] = [check_time, check_time, check_time]
+        if as_of is not None:
+            sql += f" AND COALESCE({alias}.observed_at, {alias}.created_at) <= ?"
+            params.append(as_of)
+        if min_confidence is not None:
+            sql += f" AND {alias}.confidence >= ?"
+            params.append(min_confidence)
+        if max_sensitivity is not None:
+            allowed = allowed_sensitivities(max_sensitivity)
+            placeholders = ",".join("?" for _ in allowed)
+            sql += f" AND {alias}.sensitivity IN ({placeholders})"
+            params.extend(allowed)
+        return sql, params
 
     async def set_validity_window(
         self,
@@ -656,36 +700,52 @@ class DatabaseManager:
         n = len(cls._content_terms(terms)) or 1
         return max(1, -(-n // 2))
 
-    async def fts_search(self, query: str, limit: int = 20) -> list[int]:
-        """FTS5 keyword search. Returns observation IDs ranked by relevance.
+    async def fts_search_scored(
+        self,
+        query: str,
+        limit: int = 20,
+        *,
+        as_of: float | None = None,
+        valid_at: float | None = None,
+        min_confidence: float | None = None,
+        max_sensitivity: str | None = None,
+    ) -> list[tuple[int, float]]:
+        """FTS5 keyword search returning positive BM25 magnitude scores.
 
-        Multi-term queries require at least half the terms (min 2) to be
-        present in a candidate before it is returned — pure OR matching lets
-        one coincidental word drag unrelated documents into results, while
-        pure AND makes every noisy real-world query return nothing.
+        Rows are filtered by lifecycle before ranking is exposed. SQLite's
+        bm25() is negative (lower is better), so the returned score is the
+        positive relevance magnitude ``max(0.0, -bm25)``. Multi-term queries
+        require at least half the content-bearing terms to be present.
         """
+        lifecycle_sql, lifecycle_params = self._lifecycle_filter_sql(
+            "o",
+            as_of=as_of,
+            valid_at=valid_at,
+            min_confidence=min_confidence,
+            max_sensitivity=max_sensitivity,
+        )
         conn = await self._ensure_init()
         match_query, raw_terms = self._sanitize_match_query(query)
         if not match_query:
             return []
         try:
-            now = time.time()
             async with conn.execute(
-                """SELECT f.obs_id, o.content FROM content_fts f
+                """SELECT f.obs_id, o.content, bm25(content_fts)
+                   FROM content_fts f
                    JOIN observations o ON o.id = f.obs_id
                    WHERE content_fts MATCH ? AND """
-                + self._active_clause("o")
+                + lifecycle_sql
                 + """
                    ORDER BY rank
                    LIMIT ?""",
-                (match_query, now, now, now, limit * 3),
+                (match_query, *lifecycle_params, limit * 3),
             ) as cur:
                 rows = await cur.fetchall()
             min_coverage = self._min_coverage_for(raw_terms)
-            selected: list[int] = []
+            selected: list[tuple[int, float]] = []
             for row in rows:
                 if self._term_coverage(row[1], raw_terms) >= min_coverage:
-                    selected.append(row[0])
+                    selected.append((row[0], max(0.0, -float(row[2]))))
                     if len(selected) >= limit:
                         break
             return selected
@@ -694,18 +754,52 @@ class DatabaseManager:
             log.warning("fts_search_failed", error=str(exc), query=query)
             return []
 
-    async def active_obs_ids(self, ids: list[int]) -> list[int]:
-        """Return the subset of ids whose observations are still active."""
+    async def fts_search(
+        self,
+        query: str,
+        limit: int = 20,
+        *,
+        as_of: float | None = None,
+        valid_at: float | None = None,
+        min_confidence: float | None = None,
+        max_sensitivity: str | None = None,
+    ) -> list[int]:
+        """FTS5 keyword search. Returns observation IDs ranked by relevance."""
+        scored = await self.fts_search_scored(
+            query,
+            limit,
+            as_of=as_of,
+            valid_at=valid_at,
+            min_confidence=min_confidence,
+            max_sensitivity=max_sensitivity,
+        )
+        return [obs_id for obs_id, _score in scored]
+
+    async def active_obs_ids(
+        self,
+        ids: list[int],
+        *,
+        as_of: float | None = None,
+        valid_at: float | None = None,
+        min_confidence: float | None = None,
+        max_sensitivity: str | None = None,
+    ) -> list[int]:
+        """Return the lifecycle-visible subset of ids, preserving input order."""
+        lifecycle_sql, lifecycle_params = self._lifecycle_filter_sql(
+            "observations",
+            as_of=as_of,
+            valid_at=valid_at,
+            min_confidence=min_confidence,
+            max_sensitivity=max_sensitivity,
+        )
         if not ids:
             return []
         conn = await self._ensure_init()
         placeholders = ",".join("?" * len(ids))
-        now = time.time()
         async with conn.execute(
             f"SELECT id FROM observations WHERE id IN ({placeholders}) AND "
-            + self._active_clause()
-            + "",
-            (*ids, now, now, now),
+            + lifecycle_sql,
+            (*ids, *lifecycle_params),
         ) as cur:
             rows = await cur.fetchall()
         active = {row[0] for row in rows}

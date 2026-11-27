@@ -17,6 +17,7 @@ Apache 2.0 — original implementation.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from typing import TYPE_CHECKING
 
@@ -24,6 +25,7 @@ from supermem.config import SUPERMEM_MAX_RETRIEVAL_TIER
 from supermem.core.retriever import RetrievalResult
 from supermem.core.vector_store import VectorStore
 from supermem.logging import get_logger
+from supermem.storage.database import allowed_sensitivities
 
 if TYPE_CHECKING:
     from supermem.storage.database import DatabaseManager
@@ -33,6 +35,14 @@ log = get_logger(__name__)
 
 RRF_K = 60
 """Reciprocal Rank Fusion smoothing constant (standard k=60)."""
+
+SEARCH_MODES: tuple[str, ...] = (
+    "hybrid",
+    "fts_only",
+    "vector_only",
+    "fts_vector",
+)
+"""Supported channel-selection modes for hybrid retrieval."""
 
 _TIER_NAMES = {1: "fts", 2: "graph", 3: "vector"}
 _TIER_NUMBERS = {name: num for num, name in _TIER_NAMES.items()}
@@ -87,63 +97,111 @@ class HybridRetriever:
         self,
         query: str,
         tier_limit: int = SUPERMEM_MAX_RETRIEVAL_TIER,
-        min_results: int = 3,
         limit: int = 20,
+        *,
+        search_mode: str = "hybrid",
+        as_of: float | None = None,
+        valid_at: float | None = None,
+        min_confidence: float | None = None,
+        max_sensitivity: str | None = None,
     ) -> RetrievalResult:
         """
-        Search through supported tiers 1 → 3 with RRF fusion.
+        Search through supported tiers 1 → 3 with explicit channel selection.
 
-        - FTS and vector run concurrently; ranked lists are fused with
-          Reciprocal Rank Fusion (k=60).
-        - Lifecycle/authority filtering runs AFTER fusion, so inactive
-          observations can never surface no matter how a tier ranked them.
-        - Graph expansion enriches fused results post-fusion (entity
-          neighbours appended behind the fused ranking).
+        - ``hybrid`` runs available content tiers and graph expansion;
+          ``fts_only`` and ``vector_only`` isolate one channel; ``fts_vector``
+          fuses FTS+vector without graph expansion.
+        - Lifecycle/bi-temporal filters are pushed into FTS and enforced
+          through the post-fusion authority filter for every channel.
+        - Graph expansion only fills spare capacity in the requested ``limit``
+          and is attribution-visible only when accepted neighbours survive the
+          lifecycle filter into the final result.
         - Optional cross-encoder rerank (SUPERMEM_RERANKER=1) re-orders the
           top fused candidates after the lifecycle filter; default OFF.
         - Skips unavailable tiers (logs WARNING); graceful degradation.
-        - Returns obs_ids ordered by fused score with source_tier of the
-          highest contributing content tier and metadata["tiers"] listing
-          every tier that contributed results.
-
-        Args:
-            query: Natural language query.
-            tier_limit: Maximum tier to try (1–3). Values above 3 are capped;
-              tier 4 is never invoked.
-            min_results: Retained for API compatibility; all available tiers
-              always run concurrently, so no short-circuiting occurs.
-            limit: Max total obs_ids to return (always respected).
-
-        Returns:
-            RetrievalResult with fused obs_ids, source_tier of the highest
-            contributing tier, and metadata["tiers"] attribution.
         """
+        if search_mode not in SEARCH_MODES:
+            raise ValueError(f"Unknown search_mode: {search_mode!r}")
+        if max_sensitivity is not None:
+            allowed_sensitivities(max_sensitivity)
+
         tier_limit = min(tier_limit, SUPERMEM_MAX_RETRIEVAL_TIER)
         t0 = time.monotonic() * 1000
 
-        # ── Concurrent content tiers: FTS5 (+ Vector when available) ─────────
+        # ── Concurrent content tiers: FTS5 (+ Vector when selected) ─────────
         # Fusion needs deeper candidate pools than the final k: evidence ranked
         # 11-30 within a leg is otherwise invisible to RRF and can never surface
         # in the fused top-`limit`.
         leg_limit = max(limit * 3, 30)
-        tasks = [self._fts.search(query, limit=leg_limit)]
-        if tier_limit >= 3 and self._vector.available:
+        run_fts = search_mode in ("hybrid", "fts_only", "fts_vector")
+        run_vector = search_mode in ("hybrid", "vector_only", "fts_vector")
+
+        tasks = []
+        channels: list[str] = []
+        if run_fts:
+            filters_requested = any(
+                value is not None
+                for value in (as_of, valid_at, min_confidence, max_sensitivity)
+            )
+            fts_parameters = inspect.signature(self._fts.search).parameters
+            fts_accepts_lifecycle = any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in fts_parameters.values()
+            ) or all(
+                name in fts_parameters
+                for name in (
+                    "as_of",
+                    "valid_at",
+                    "min_confidence",
+                    "max_sensitivity",
+                )
+            )
+            if filters_requested and fts_accepts_lifecycle:
+                tasks.append(
+                    self._fts.search(
+                        query,
+                        limit=leg_limit,
+                        as_of=as_of,
+                        valid_at=valid_at,
+                        min_confidence=min_confidence,
+                        max_sensitivity=max_sensitivity,
+                    )
+                )
+            else:
+                # Narrow test doubles implement only BaseRetriever.search. The
+                # post-fusion authority filter still enforces every lifecycle
+                # predicate, so omitting pushdown there cannot broaden results.
+                tasks.append(self._fts.search(query, limit=leg_limit))
+            channels.append("fts")
+
+        vector_selected = run_vector and tier_limit >= 3 and self._vector.available
+        if vector_selected:
             tasks.append(self._vector.search(query, limit=leg_limit))
-        else:
+            channels.append("vector")
+        elif run_vector:
             log.warning("tier3_skipped", reason="unavailable or above tier_limit")
-        r1, *rest = await asyncio.gather(*tasks)
-        r3 = rest[0] if rest else None
 
-        contributing: list[str] = []
-        if r1.obs_ids:
-            contributing.append(_TIER_NAMES[r1.source_tier])
-        if r3 is not None and r3.obs_ids:
-            contributing.append(_TIER_NAMES[r3.source_tier])
+        results = await asyncio.gather(*tasks) if tasks else []
+        r1 = RetrievalResult(source_tier=1)
+        r3 = RetrievalResult(source_tier=3)
+        for channel, result in zip(channels, results):
+            if channel == "fts":
+                r1 = result
+            elif channel == "vector":
+                r3 = result
 
-        fused_ids = rrf_fuse(r1.obs_ids, r3.obs_ids if r3 else [])
+        r1_ids = list(r1.obs_ids)
+        r3_ids = list(r3.obs_ids)
+        fused_ids = rrf_fuse(r1_ids, r3_ids)
 
         # ── Lifecycle authority filter AFTER fusion ──────────────────────────
-        fused_ids = await self._active_ids(fused_ids)
+        fused_ids = await self._active_ids(
+            fused_ids,
+            as_of=as_of,
+            valid_at=valid_at,
+            min_confidence=min_confidence,
+            max_sensitivity=max_sensitivity,
+        )
 
         # ── Optional local cross-encoder rerank (flag-gated, default OFF) ────
         # Re-ranks the top fused candidates by query-document relevance.
@@ -153,26 +211,63 @@ class HybridRetriever:
         # ── Graph enrichment (Tier 2): entity expansion from fused seeds ─────
         # The graph tier does not rank by query relevance — it BFS-expands
         # entities mentioned in seed observations — so it appends new ids
-        # behind the fused ordering rather than participating in RRF.
-        if tier_limit >= 2 and self._graph_retriever.available:
+        # behind the fused ordering rather than participating in RRF. It only
+        # runs when the fused content tiers leave capacity inside the caller's
+        # requested limit; otherwise expansion cannot affect the final page.
+        graph_added: list[int] = []
+        remaining = limit - len(fused_ids)
+        if (
+            search_mode == "hybrid"
+            and tier_limit >= 2
+            and self._graph_retriever.available
+            and remaining > 0
+            and fused_ids
+        ):
             r2 = await self._graph_retriever.expand_from(
                 seed_obs_ids=fused_ids,
                 exclude_ids=set(fused_ids),
-                limit=limit,
+                limit=remaining,
             )
             if r2.obs_ids:
-                contributing.append(_TIER_NAMES[r2.source_tier])
-                enriched = await self._active_ids(r2.obs_ids)
+                enriched = await self._active_ids(
+                    r2.obs_ids,
+                    as_of=as_of,
+                    valid_at=valid_at,
+                    min_confidence=min_confidence,
+                    max_sensitivity=max_sensitivity,
+                )
                 seen = set(fused_ids)
-                fused_ids += [i for i in enriched if i not in seen]
+                for obs_id in enriched:
+                    if obs_id in seen or obs_id in graph_added:
+                        continue
+                    graph_added.append(obs_id)
+                    if len(graph_added) >= remaining:
+                        break
+                fused_ids += graph_added
+
+        final_ids = fused_ids[:limit]
+        final_set = set(final_ids)
+        contributing: list[str] = []
+        if final_set.intersection(r1_ids):
+            contributing.append("fts")
+        if final_set.intersection(r3_ids):
+            contributing.append("vector")
+        if graph_added and final_set.intersection(graph_added):
+            contributing.append("graph")
+        if rerank_applied and final_ids:
+            contributing.append("rerank")
 
         highest_tier = max(
             (_TIER_NUMBERS[name] for name in contributing if name in _TIER_NUMBERS),
             default=0,
         )
-        if rerank_applied:
-            contributing.append("rerank")
-        return self._build(fused_ids[:limit], highest_tier, t0, tiers=contributing)
+        return self._build(
+            final_ids,
+            highest_tier,
+            t0,
+            tiers=contributing,
+            search_mode=search_mode,
+        )
 
     # ── Convenience pass-throughs ─────────────────────────────────────────────
 
@@ -180,9 +275,23 @@ class HybridRetriever:
         """Batch fetch full observation records by IDs."""
         return await self._db.get_observations(ids)
 
-    async def _active_ids(self, ids: list[int]) -> list[int]:
+    async def _active_ids(
+        self,
+        ids: list[int],
+        *,
+        as_of: float | None = None,
+        valid_at: float | None = None,
+        min_confidence: float | None = None,
+        max_sensitivity: str | None = None,
+    ) -> list[int]:
         """Filter candidate ids through the database lifecycle status."""
-        return await self._db.active_obs_ids(ids)
+        return await self._db.active_obs_ids(
+            ids,
+            as_of=as_of,
+            valid_at=valid_at,
+            min_confidence=min_confidence,
+            max_sensitivity=max_sensitivity,
+        )
 
     async def get_timeline(self, obs_id: int, window: int = 5) -> list[dict]:
         """Chronological context around an observation."""
@@ -229,7 +338,12 @@ class HybridRetriever:
 
     @staticmethod
     def _build(
-        obs_ids: list[int], tier: int, t0: float, tiers: list[str]
+        obs_ids: list[int],
+        tier: int,
+        t0: float,
+        tiers: list[str],
+        *,
+        search_mode: str,
     ) -> RetrievalResult:
         latency = time.monotonic() * 1000 - t0
         log.info(
@@ -237,11 +351,12 @@ class HybridRetriever:
             results=len(obs_ids),
             highest_tier=tier,
             tiers=tiers,
+            search_mode=search_mode,
             latency_ms=round(latency, 1),
         )
         return RetrievalResult(
             obs_ids=obs_ids,
             source_tier=tier,
             latency_ms=latency,
-            metadata={"fusion": "rrf", "tiers": tiers},
+            metadata={"fusion": "rrf", "search_mode": search_mode, "tiers": tiers},
         )
