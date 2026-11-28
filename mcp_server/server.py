@@ -3,6 +3,8 @@
 Tools:
   use_memory_agent   — original tool, now routes through HybridRetriever first
   supermem_hybrid      — explicit tiered search with source_tier metadata
+  supermem_remember   — atomic belief revision with slot supersession
+  supermem_history    — inspect observation revision chains
   get_timeline       — chronological context around an observation
   get_observations   — batch fetch full observation content by IDs
   list_open_tasks    — local open-loop/task extraction
@@ -52,10 +54,14 @@ from supermem.config import (  # noqa: E402
     SUPERMEM_API_KEY,
     SUPERMEM_DEFAULT_TIER_LIMIT,
     SUPERMEM_MAX_RETRIEVAL_TIER,
-    SUPERMEM_MIN_RESULTS,
     SUPERMEM_RATE_LIMIT,
     SUPERMEM_VAULT_PATH,
+    mcp_host_from_env,
+    mcp_path_from_env,
+    mcp_port_from_env,
+    mcp_transport_from_env,
 )  # noqa: E402
+from supermem.errors import ConflictError  # noqa: E402
 from supermem.logging import get_logger, bind_request_id  # noqa: E402
 
 log = get_logger(__name__)
@@ -65,9 +71,10 @@ log = get_logger(__name__)
 
 @dataclasses.dataclass
 class ServerContext:
+    stores: Any = None  # MemoryStores
     db: Any = None  # DatabaseManager
     graph: Any = None  # KuzuGraphManager
-    chroma: Any = None  # ChromaManager
+    vector: Any = None  # VectorStore
     retriever: Any = None  # HybridRetriever
     capture: Any = None  # ObservationCapture
     session_mgr: Any = None  # SessionManager
@@ -111,7 +118,7 @@ def _read_filters() -> str:
 
 
 def _transport_is_stdio() -> bool:
-    return os.getenv("MCP_TRANSPORT", "stdio").strip().lower() == "stdio"
+    return mcp_transport_from_env() == "stdio"
 
 
 _TRUSTED_LOCAL_STDIO = object()
@@ -399,7 +406,6 @@ async def use_memory_agent(question: str, ctx: Context) -> str:
             result = await _ctx.retriever.search(
                 query=query,
                 tier_limit=_retrieval_tier_limit(ctx, SUPERMEM_DEFAULT_TIER_LIMIT),
-                min_results=SUPERMEM_MIN_RESULTS,
             )
 
             if result.obs_ids:
@@ -428,6 +434,12 @@ async def supermem_hybrid(
     query: str,
     tier_limit: int = SUPERMEM_MAX_RETRIEVAL_TIER,
     ctx: Context = None,  # type: ignore[assignment]
+    as_of: float | None = None,
+    valid_at: float | None = None,
+    min_confidence: float | None = None,
+    max_sensitivity: str | None = None,
+    search_mode: str = "hybrid",
+    fusion: str | None = None,
 ) -> dict[str, Any]:
     """
     Hybrid memory search (RRF-fused tiers) with digest-verifiable citations.
@@ -440,6 +452,12 @@ async def supermem_hybrid(
     Args:
         query: Natural language search query.
         tier_limit: Maximum tier to try (1–3). Requests above 3 are capped.
+        as_of: Optional observation-time upper bound.
+        valid_at: Optional timestamp at which expiry/validity are evaluated.
+        min_confidence: Optional minimum observation confidence.
+        max_sensitivity: Optional maximum visible sensitivity level.
+        search_mode: hybrid, fts_only, vector_only, or fts_vector.
+        fusion: Optional fusion algorithm override (rrf or score_interp).
 
     Returns:
         Structured result (MCP ``structuredContent``): obs_ids, source_tier,
@@ -456,7 +474,14 @@ async def supermem_hybrid(
 
     try:
         result = await _ctx.retriever.search(
-            query=query, tier_limit=_retrieval_tier_limit(ctx, tier_limit)
+            query=query,
+            tier_limit=_retrieval_tier_limit(ctx, tier_limit),
+            as_of=as_of,
+            valid_at=valid_at,
+            min_confidence=min_confidence,
+            max_sensitivity=max_sensitivity,
+            search_mode=search_mode,
+            fusion=fusion,
         )
         obs_list = (
             await _ctx.retriever.get_observations(result.obs_ids)
@@ -484,6 +509,66 @@ async def supermem_hybrid(
     except Exception as exc:
         log.warning("supermem_hybrid_error", error=str(exc))
         return {"error": str(exc), "obs_ids": []}
+
+
+@mcp.tool
+async def supermem_remember(
+    content: str,
+    slot_key: str | None = None,
+    replaces_obs_id: int | None = None,
+    expected_obs_id: int | None = None,
+    confidence: float = 1.0,
+    sensitivity: str = "normal",
+    ctx: Context = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Atomically remember a belief revision with optional slot supersession.
+
+    ``slot_key`` identifies a mutable fact slot (for example ``user.editor``);
+    the new value atomically supersedes prior active values for that slot.
+    ``expected_obs_id`` is an optimistic CAS guard against stale concurrent
+    revisions. Vector synchronization is best-effort and never weakens the
+    authoritative SQLite lifecycle update.
+    """
+    denial = _guard_tool(ctx, "supermem_remember")
+    if denial:
+        return {"error": denial, "conflict": False}
+    if _ctx.stores is None:
+        return {"error": "Memory stores not initialised", "conflict": False}
+    try:
+        result = await _ctx.stores.write_observation_with_revision(
+            content,
+            slot_key=slot_key,
+            replaces_obs_id=replaces_obs_id,
+            expected_obs_id=expected_obs_id,
+            confidence=confidence,
+            sensitivity=sensitivity,
+        )
+        result["conflict"] = False
+        return result
+    except ConflictError as exc:
+        return {"error": str(exc), "conflict": True}
+    except Exception as exc:
+        log.warning("supermem_remember_error", error=str(exc))
+        return {"error": str(exc), "conflict": False}
+
+
+@mcp.tool
+async def supermem_history(
+    obs_id: int,
+    ctx: Context = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Return the complete revision chain containing an observation."""
+    denial = _guard_tool(ctx, "supermem_history")
+    if denial:
+        return {"error": denial, "obs_id": obs_id, "history": []}
+    if _ctx.db is None:
+        return {"error": "Database not initialised", "obs_id": obs_id, "history": []}
+    try:
+        history = await _ctx.db.get_revision_history(obs_id)
+        return {"obs_id": obs_id, "history": history}
+    except Exception as exc:
+        log.warning("supermem_history_error", obs_id=obs_id, error=str(exc))
+        return {"error": str(exc), "obs_id": obs_id, "history": []}
 
 
 @mcp.tool
@@ -712,14 +797,7 @@ async def retract_observation(
     if _ctx.db is None:
         return json.dumps({"error": "Database not initialised", "retracted": False})
     try:
-        retracted = await _ctx.db.retract_observation(obs_id, reason=reason or None)
-        if retracted and _ctx.chroma is not None:
-            try:
-                await _ctx.chroma.delete_obs(obs_id)
-            except Exception as exc:
-                log.warning(
-                    "retract_vector_delete_failed", obs_id=obs_id, error=str(exc)
-                )
+        retracted = await _ctx.stores.retract_observation(obs_id, reason=reason or None)
         return json.dumps({"obs_id": obs_id, "retracted": retracted}, indent=2)
     except Exception as exc:
         log.warning("retract_observation_error", obs_id=obs_id, error=str(exc))
@@ -736,47 +814,25 @@ async def _startup() -> None:
     the server is non-functional. Non-critical failures (graph, vector, vault
     indexer) are logged and the server continues in degraded mode.
     """
-    from supermem.storage.database import DatabaseManager
-    from supermem.storage.graph import KuzuGraphManager
-    from supermem.storage.vector import create_vector_manager
-    from supermem.retrieval.hybrid import HybridRetriever
+    from supermem.composition import open_memory_stores
     from supermem.capture.session import SessionManager
     from supermem.capture.compressor import MemoryCompressor
     from supermem.capture.observation import ObservationCapture
     from supermem.indexer.vault import VaultIndexer
 
-    # ── Critical: database must succeed ──────────────────────────────────────
-    _ctx.db = DatabaseManager()
-    await _ctx.db.init()  # raises StorageError on failure
-
-    # ── Non-critical: graph + vector (degrade gracefully if unavailable) ─────
-    # KuzuGraphManager.init() handles "kuzu not installed" internally (available=False).
-    # We only catch unexpected init errors so the server keeps running.
-    _ctx.graph = KuzuGraphManager()
-    try:
-        _ctx.graph.init()
-    except Exception as exc:
-        log.warning("graph_init_failed", error=str(exc))
-
-    _ctx.chroma = create_vector_manager()
-    try:
-        _ctx.chroma.init()
-    except Exception as exc:
-        log.warning("chroma_init_failed", error=str(exc))
-        _ctx.chroma = None
-
-    _ctx.retriever = HybridRetriever(
-        db=_ctx.db,
-        graph=_ctx.graph,
-        chroma=_ctx.chroma,
-        memory_path=str(SUPERMEM_VAULT_PATH),
-    )
+    # Canonical store wiring: database failure is critical and propagates;
+    # graph/vector degradation policy is owned by the composition module.
+    _ctx.stores = await open_memory_stores()
+    _ctx.db = _ctx.stores.db
+    _ctx.graph = _ctx.stores.graph
+    _ctx.vector = _ctx.stores.vector
+    _ctx.retriever = _ctx.stores.retriever
 
     # ── Non-critical: model client (optional, for compression/summaries) ─────
     try:
-        from supermem.core.model_client import BaseModelClient
+        from supermem.model.base import create_model_client_from_env
 
-        _ctx.model_client = BaseModelClient.from_env()
+        _ctx.model_client = create_model_client_from_env()
     except Exception as exc:
         log.info("model_client_unavailable", reason=str(exc))
         _ctx.model_client = None
@@ -791,7 +847,7 @@ async def _startup() -> None:
         vault = VaultIndexer(
             db=_ctx.db,
             graph=_ctx.graph,
-            vector=_ctx.chroma,
+            vector=_ctx.vector,
             vault_path=SUPERMEM_VAULT_PATH,
         )
         await vault.walk()
@@ -813,9 +869,9 @@ async def _shutdown() -> None:
             await _ctx.session_mgr.end(_ctx.session_id, _ctx.model_client)
         except Exception as exc:
             log.warning("shutdown_session_error", error=str(exc))
-    if _ctx.db is not None:
+    if _ctx.stores is not None:
         try:
-            await _ctx.db.close()
+            await _ctx.stores.close()
         except Exception:
             pass
     log.info("supermem_server_stopped")
@@ -860,15 +916,15 @@ def _format_obs_reply(obs_list: list[dict], tier: int) -> str:
 
 async def _main() -> None:
     """Run one supported FastMCP transport inside its own async lifecycle."""
-    transport = os.getenv("MCP_TRANSPORT", "stdio").strip().lower()
+    transport = mcp_transport_from_env()
     if transport == "http":
         if not SUPERMEM_API_KEY:
             raise ValueError(
                 "SUPERMEM_API_KEY is required for the primary MCP HTTP transport."
             )
-        host = _validated_loopback_host(os.getenv("MCP_HOST"))
-        path = os.getenv("MCP_PATH", "/mcp/")
-        port_str = os.getenv("MCP_PORT", "")
+        host = _validated_loopback_host(mcp_host_from_env())
+        path = mcp_path_from_env()
+        port_str = mcp_port_from_env()
         if not port_str or port_str == "0":
             port = _ephemeral_loopback_port(host)
         else:

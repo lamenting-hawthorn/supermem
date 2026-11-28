@@ -56,6 +56,14 @@ class ExpectedOutcome:
     must_exclude: list[str] = field(default_factory=list)
     expect_empty: bool = False
     source_uri: str | None = None
+    # Session-level recall targets (LongMemEval convention): a hit is any
+    # result whose source_uri is in this set. When present, it is the primary
+    # oracle; must_include remains a secondary verbatim-content diagnostic.
+    source_uris: list[str] = field(default_factory=list)
+    # Source-benchmark question type (e.g. LongMemEval "multi-session"),
+    # carried through conversion so metrics can break down by it. None for
+    # datasets that do not carry a question taxonomy.
+    question_type: str | None = None
     phase: int = 1
 
 
@@ -74,6 +82,14 @@ class BenchmarkCase:
 
     @classmethod
     def from_json(cls, raw: dict) -> "BenchmarkCase":
+        missing = [key for key in ("query_id", "query") if key not in raw]
+        if missing:
+            raise ValueError(
+                "benchmark case is missing required comparative-schema "
+                f"keys {missing}; bm0-local uses the frozen-oracle schema "
+                "(id/scenario/query) consumed by benchmarks/runner.py, not "
+                "this harness"
+            )
         exp_raw = raw.get("expected", {})
         expected = ExpectedOutcome(
             case_type=exp_raw.get("case_type", "exact_positive"),
@@ -81,6 +97,8 @@ class BenchmarkCase:
             must_exclude=list(exp_raw.get("must_exclude", [])),
             expect_empty=bool(exp_raw.get("expect_empty", False)),
             source_uri=exp_raw.get("source_uri"),
+            source_uris=list(exp_raw.get("source_uris", [])),
+            question_type=exp_raw.get("question_type"),
             phase=int(exp_raw.get("phase", 1)),
         )
         tb = raw.get("temporal_bound")

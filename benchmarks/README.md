@@ -1,25 +1,44 @@
 # supermem benchmarks
 
-Two complementary harnesses live here:
+Two intentionally distinct benchmark surfaces live here. They are **not**
+alternative front ends for one harness and must not be merged:
 
-1. **BM-0 contract harness** (`python -m benchmarks.runner`, `make bm0`) — the
-   frozen acceptance proof from `docs/handoffs/01-bm0-acceptance-contract.md`.
-   Exercises `supermem.local_cited_memory.LocalCitedMemory` end to end:
-   immutable source revisions → canonical SQLite state → authoritative FTS5
-   retrieval with digest-verifiable citations. Fresh temp state per fixture;
-   run twice and compare `normalized_run_digest`.
-
-2. **Competitive benchmark** (`python -m benchmarks.compare_runner`,
-   `make bench`) — multi-adapter retrieval-quality comparison so we can know
-   our place and track regressions forever:
+1. **Frozen BM-0 acceptance surface** — `benchmarks/runner.py` +
+   `benchmarks/datasets/bm0-local` + `supermem.local_cited_memory.LocalCitedMemory`.
+   This is the frozen lifecycle-invariant acceptance oracle from
+   `docs/handoffs/01-bm0-acceptance-contract.md`. It exercises immutable source
+   revisions → canonical SQLite state → authoritative FTS5 retrieval with
+   digest-verifiable citations. Fresh temp state per fixture; run twice and
+   compare `normalized_run_digest`.
 
    ```bash
-   uv run python -m benchmarks.compare_runner                       # default adapters
+   uv run python -m benchmarks.runner --output-root artifacts/bm0
+   make bm0
+   ```
+
+2. **Comparative quality/ablation surface** — `benchmarks/compare_runner.py` +
+   `competitive-local`, `paraphrase-local`, and generated `longmemeval-*`
+   datasets. This harness compares retrieval quality, lifecycle contamination,
+   citations, latency, and adapter ablations over the production retrieval
+   adapters. It is evidence for quality tradeoffs, not the frozen BM-0
+   acceptance gate.
+
+   ```bash
+   uv run python -m benchmarks.compare_runner run --dataset competitive-local
+   uv run python -m benchmarks.compare_runner run --dataset paraphrase-local --adapters no_memory raw_history supermem_fts supermem_hybrid
+   uv run python -m benchmarks.compare_runner run --dataset longmemeval-subset --adapters supermem_fts supermem_hybrid
    uv run python -m benchmarks.compare_runner compare artifacts/<old> artifacts/<new>
+   make bench                    # competitive-local default adapters
+   make bench-with DATASET=paraphrase-local
    ```
 
    Artifacts land in `artifacts/<run-id>/<adapter>/…` (gitignored). Exit code 1
    if any product-adapter gate regressed.
+
+`LocalCitedMemory` is therefore a benchmark-owned BM-0 reproducibility
+contract, not a second production retrieval path. Production retrieval remains
+the lifecycle-aware `HybridRetriever`/`DatabaseManager` stack exercised by the
+comparative adapters.
 
 ## Competitive-benchmark adapters
 
@@ -28,7 +47,7 @@ Two complementary harnesses live here:
 | `no_memory` | Contamination baseline: must return nothing for every query |
 | `raw_history` | Naive keyword-overlap RAG baseline (no lifecycle awareness) |
 | `supermem_fts` | The real SQLite+FTS5 pipeline: supersession, deletion, retraction, live expiry, privacy stripping, citations |
-| `supermem_hybrid` | FTS + vector fusion via the production path (`create_vector_manager` → sqlite-vec + `HybridRetriever` RRF, post-fusion lifecycle filter) |
+| `supermem_hybrid` | FTS + vector fusion via the production path (`create_vector_manager` → sqlite-vec + `HybridRetriever` RRF, first-class lifecycle/bi-temporal filtering) |
 
 Baseline adapters are informational; gate failures fail the run only for
 `supermem_*` adapters.

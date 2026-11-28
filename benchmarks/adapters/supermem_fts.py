@@ -69,18 +69,13 @@ class SupermemFtsAdapter(BaseBenchmarkAdapter):
         assert self._db is not None and self._workspace is not None
         import re
 
-        conn = await self._db._ensure_init()
         for md in sorted((dataset_dir / "sources").glob("*.md")):
             text = md.read_text(encoding="utf-8")
             m = re.match(r"^---\s*\nobserved_at:\s*([0-9.]+)\s*\n---\s*\n", text)
             if not m:
                 continue
             entity_name = f"entities/{md.stem}"
-            await conn.execute(
-                "UPDATE observations SET observed_at = ? WHERE source_id = ?",
-                (float(m.group(1)), entity_name),
-            )
-        await conn.commit()
+            await self._db.set_observed_at_for_source(entity_name, float(m.group(1)))
 
     async def mutate(self, mutation: Mutation) -> None:
         assert self._workspace is not None and self._db is not None
@@ -110,11 +105,7 @@ class SupermemFtsAdapter(BaseBenchmarkAdapter):
                 raise RuntimeError(
                     f"expire_obs: no active observation matches {p['match_substring']!r}"
                 )
-            conn = await self._db._ensure_init()
-            await conn.execute(
-                "UPDATE observations SET expires_at = 1.0 WHERE id = ?", (obs_id,)
-            )
-            await conn.commit()
+            await self._db.expire_observation(obs_id, 1.0)
         elif mutation.type == "archive_obs":
             obs_id, source_id = await self._find_active_obs(p["match_substring"])
             if obs_id is None:
@@ -136,23 +127,35 @@ class SupermemFtsAdapter(BaseBenchmarkAdapter):
     async def _find_active_obs(
         self, match_substring: str
     ) -> tuple[int | None, str | None]:
-        conn = await self._db._ensure_init()
-        async with conn.execute(
-            "SELECT id, source_id FROM observations WHERE status = 'active' AND instr(content, ?) > 0 ORDER BY id",
-            (match_substring,),
-        ) as cur:
-            row = await cur.fetchone()
-        if row is None:
+        assert self._db is not None
+        found = await self._db.find_active_observation_by_content(match_substring)
+        if found is None:
             return None, None
-        return row[0], row[1]
+        return found["id"], found["source_id"]
 
     async def retrieve(self, query: str, k: int = 10) -> list[CitedResult]:
         assert self._db is not None and self._workspace is not None
         started = time.perf_counter()
         ids = await self._db.fts_search(query, limit=k)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        return await self._cited_results(ids, latency_ms)
+
+    async def retrieve_with_bound(
+        self, query: str, k: int, as_of: float
+    ) -> list[CitedResult]:
+        """Temporal-bound retrieval with the bound enforced before top-k."""
+        assert self._db is not None and self._workspace is not None
+        started = time.perf_counter()
+        ids = await self._db.fts_search(query, limit=k, as_of=as_of)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        return await self._cited_results(ids, latency_ms)
+
+    async def _cited_results(
+        self, ids: list[int], latency_ms: float
+    ) -> list[CitedResult]:
+        assert self._db is not None and self._workspace is not None
         rows = await self._db.get_observations(ids)
         by_id = {row["id"]: row for row in rows}
-        latency_ms = (time.perf_counter() - started) * 1000.0
         results: list[CitedResult] = []
         for rank, oid in enumerate(ids, start=1):
             row = by_id.get(oid)
@@ -178,31 +181,6 @@ class SupermemFtsAdapter(BaseBenchmarkAdapter):
                 )
             )
         return results
-
-    async def retrieve_with_bound(
-        self, query: str, k: int, as_of: float
-    ) -> list[CitedResult]:
-        """Temporal-bound retrieval: effective time falls back to created_at."""
-        results = await self.retrieve(query, k=k)
-        conn = await self._db._ensure_init()
-
-        kept: list[CitedResult] = []
-        for res in results:
-            try:
-                oid = int(res.memory_id)
-            except ValueError:
-                kept.append(res)
-                continue
-            async with conn.execute(
-                "SELECT observed_at, created_at FROM observations WHERE id = ?", (oid,)
-            ) as cur:
-                row = await cur.fetchone()
-            if row is None:
-                continue
-            effective_time = row[0] if row[0] is not None else row[1]
-            if effective_time is not None and effective_time <= as_of:
-                kept.append(res)
-        return kept
 
     async def teardown(self) -> None:
         if self._db is not None:

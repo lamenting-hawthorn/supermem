@@ -238,3 +238,83 @@ def test_cmd_restore_rejects_path_traversal(tmp_path: Path):
             cmd_restore(ns)
 
     assert not outside.exists()
+
+
+def test_connect_list_parse():
+    ns = _parse(["connect", "--list"])
+    assert ns.command == "connect"
+    assert ns.list is True
+    assert ns.connector is None
+    assert ns.source is None
+
+
+def test_connect_output_parse():
+    ns = _parse(["connect", "chatgpt", "/tmp/x.zip", "--output", "/tmp/vault"])
+    assert ns.output == "/tmp/vault"
+
+
+def test_cmd_connect_list_outputs_shared_registry(capsys):
+    import argparse
+    from supermem.__main__ import cmd_connect
+    from memory_connectors.registry import available_connectors
+
+    cmd_connect(
+        argparse.Namespace(
+            connector=None,
+            source=None,
+            max_items=None,
+            token=None,
+            output=None,
+            list=True,
+        )
+    )
+
+    out = capsys.readouterr().out
+    for name in available_connectors():
+        assert name in out
+
+
+def test_cmd_connect_honors_output(tmp_path: Path):
+    import argparse
+    from supermem.__main__ import cmd_connect
+
+    instances = []
+
+    class FakeConnector:
+        def __init__(self, output_path: str, **kwargs):
+            self.output_path = output_path
+            self.kwargs = kwargs
+            instances.append(self)
+
+        def connect(self, source_path: str, max_items=None):
+            self.source_path = source_path
+            self.max_items = max_items
+
+    ns = argparse.Namespace(
+        connector="github",
+        source="owner/repo",
+        max_items=3,
+        token=None,
+        output=str(tmp_path / "vault"),
+        list=False,
+    )
+    with patch(
+        "memory_connectors.registry.load_connector_class", return_value=FakeConnector
+    ):
+        cmd_connect(ns)
+
+    assert instances[0].output_path == str(tmp_path / "vault")
+    assert instances[0].source_path == "owner/repo"
+    assert instances[0].max_items == 3
+
+
+def test_connector_registry_is_shared_with_legacy_cli():
+    from memory_connectors.registry import CONNECTOR_SPECS
+    import memory_connectors.memory_connect as legacy_cli
+
+    assert set(legacy_cli.CONNECTORS) == set(CONNECTOR_SPECS)
+    for name, connector_class in legacy_cli.CONNECTORS.items():
+        assert (
+            connector_class.__module__ + "." + connector_class.__name__
+            == CONNECTOR_SPECS[name]
+        )

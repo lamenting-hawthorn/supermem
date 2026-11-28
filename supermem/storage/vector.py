@@ -1,14 +1,16 @@
 """ChromaManager — legacy ChromaDB vector store (optional tier 3).
 
 Only active when SUPERMEM_VECTOR=true. Degrades gracefully when chromadb
-is not installed or the flag is off. Embedding-provider selection and the
-pluggable-backend factory live in supermem.storage.vector_factory; prefer
-``create_vector_manager()`` at construction sites so SUPERMEM_VECTOR_BACKEND
-is honored.
+is not installed or the flag is off. Embedding-provider selection lives in
+supermem.storage.embedding; backend selection lives in
+supermem.storage.vector_factory. Construction
+sites should use ``create_vector_manager()`` so SUPERMEM_VECTOR_BACKEND is
+honored.
 """
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -19,9 +21,7 @@ from supermem.config import (
     embedding_provider_from_env,
 )
 from supermem.logging import get_logger
-from supermem.storage.vector_factory import (
-    UnavailableVectorManager,
-    create_vector_manager,
+from supermem.storage.embedding import (
     format_identity,
     get_embedder,
     identity_matches,
@@ -30,14 +30,7 @@ from supermem.storage.vector_factory import (
 
 log = get_logger(__name__)
 
-__all__ = [
-    "ChromaManager",
-    "UnavailableVectorManager",
-    "create_vector_manager",
-    "format_identity",
-    "get_embedder",
-    "parse_stored_identity",
-]
+__all__ = ["ChromaManager", "resolve_embedder"]
 
 # Collection metadata key under which the producing embedder's identity is
 # persisted (canonical JSON string). Collections predating this key report
@@ -85,6 +78,11 @@ class ChromaManager:
     _COLLECTION = "supermem_memory"
 
     def __init__(self, db_path: Path | None = None):
+        warnings.warn(
+            "The Chroma vector backend is deprecated; use sqlite-vec (default) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self._path = db_path or SUPERMEM_CHROMA_PATH
         self._chroma = _import_chroma()
         self._client: Any = None
@@ -208,6 +206,19 @@ class ChromaManager:
                 source_uri=source_uri,
                 error=str(exc),
             )
+
+    async def upsert_many(
+        self, items: list[tuple[list[str], int | None, str | None]]
+    ) -> None:
+        """Bulk ingest as per-item ``upsert_chunks`` calls.
+
+        Chroma has no batching advantage here — embedding happens inside its
+        own collection pipeline — so the loop simply forwards each item.
+        ``upsert_chunks`` isolates and logs its own errors, so one failing
+        item never discards the rest of the batch.
+        """
+        for chunks, obs_id, source_uri in items:
+            await self.upsert_chunks(chunks, obs_id=obs_id, source_uri=source_uri)
 
     async def search(self, query: str, limit: int = 10) -> list[tuple[int, float]]:
         """Semantic search. Returns ``(obs_id, distance)`` ranked by relevance.

@@ -50,41 +50,42 @@ from supermem.logging import get_logger
 from supermem.retrieval.hybrid import HybridRetriever
 from supermem.storage.database import DatabaseManager
 from supermem.storage.graph import KuzuGraphManager
-from supermem.storage.vector import ChromaManager, create_vector_manager
+from supermem import __version__ as supermem_version
+from supermem.composition import MemoryStores, open_memory_stores
+from supermem.core.vector_store import VectorStore
 
 log = get_logger(__name__)
 
 # ── Shared state ──────────────────────────────────────────────────────────────
 
+_stores: MemoryStores | None = None
 _db: DatabaseManager | None = None
 _graph: KuzuGraphManager | None = None
-_chroma: ChromaManager | None = None
+_vector: VectorStore | None = None
 _retriever: HybridRetriever | None = None
 
 # ── App ───────────────────────────────────────────────────────────────────────
 
-app = FastAPI(title="Recall Worker", version="2.0.0", docs_url="/docs")
+app = FastAPI(title="supermem Worker", version=supermem_version, docs_url="/docs")
 
 _STATIC_DIR = Path(__file__).parent / "static"
 
 
 @app.on_event("startup")
 async def _startup() -> None:
-    global _db, _graph, _chroma, _retriever
-    _db = DatabaseManager()
-    await _db.init()
-    _graph = KuzuGraphManager()
-    _graph.init()
-    _chroma = create_vector_manager()
-    _chroma.init()
-    _retriever = HybridRetriever(db=_db, graph=_graph, chroma=_chroma)
+    global _stores, _db, _graph, _vector, _retriever
+    _stores = await open_memory_stores()
+    _db = _stores.db
+    _graph = _stores.graph
+    _vector = _stores.vector
+    _retriever = _stores.retriever
     log.info("worker_started", port=SUPERMEM_WORKER_PORT)
 
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
-    if _db:
-        await _db.close()
+    if _stores:
+        await _stores.close()
     log.info("worker_stopped")
 
 
@@ -129,7 +130,7 @@ async def oauth_protected_resource_metadata(request: Request) -> JSONResponse:
 async def health() -> JSONResponse:
     db_ok = await _db.health() if _db else False
     graph_ok = _graph.available if _graph else False
-    vector_ok = _chroma.available if _chroma else False
+    vector_ok = _vector.available if _vector else False
     status = "ok" if db_ok else "degraded"
     return JSONResponse(
         {
@@ -150,30 +151,7 @@ async def list_sessions(
     if not _db:
         raise HTTPException(503, "Database not available")
     try:
-        async with _db._conn.execute(  # type: ignore[union-attr]
-            "SELECT id, started_at, ended_at, summary FROM sessions ORDER BY started_at DESC LIMIT ?",
-            (limit,),
-        ) as cur:
-            rows = await cur.fetchall()
-        sessions = []
-        for row in rows:
-            sid = row[0]
-            async with _db._conn.execute(  # type: ignore[union-attr]
-                "SELECT COUNT(*) FROM observations "
-                "WHERE session_id = ? AND status = 'active'",
-                (sid,),
-            ) as cur2:
-                obs_count = (await cur2.fetchone())[0]
-            sessions.append(
-                {
-                    "id": sid,
-                    "started_at": row[1],
-                    "ended_at": row[2],
-                    "summary": row[3],
-                    "obs_count": obs_count,
-                }
-            )
-        return JSONResponse(sessions)
+        return JSONResponse(await _db.list_recent_sessions(limit=limit))
     except Exception as exc:
         raise HTTPException(500, str(exc))
 
@@ -189,23 +167,13 @@ async def list_observations(
     if not _db:
         raise HTTPException(503, "Database not available")
     try:
-        where_clauses = ["status = 'active'"]
-        params: list[Any] = []
-        if session_id is not None:
-            where_clauses.append("session_id = ?")
-            params.append(session_id)
-        if obs_type is not None:
-            where_clauses.append("type = ?")
-            params.append(obs_type)
-        where = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
-        params += [limit, offset]
-        async with _db._conn.execute(  # type: ignore[union-attr]
-            f"SELECT id, session_id, created_at, content, tier_used, latency_ms, type "
-            f"FROM observations {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
-            params,
-        ) as cur:
-            rows = await cur.fetchall()
-        return JSONResponse([dict(r) for r in rows])
+        rows = await _db.list_active_observations(
+            session_id=session_id,
+            obs_type=obs_type,
+            limit=limit,
+            offset=offset,
+        )
+        return JSONResponse(rows)
     except Exception as exc:
         raise HTTPException(500, str(exc))
 
@@ -310,18 +278,13 @@ async def retract_observation_endpoint(
     body: RetractionRequest | None = None,
     _: None = Depends(_require_auth),
 ) -> JSONResponse:
-    if not _db:
+    if not _stores:
         raise HTTPException(503, "Database not available")
-    retracted = await _db.retract_observation(
+    retracted = await _stores.retract_observation(
         obs_id, reason=(body.reason if body else None)
     )
     if not retracted:
         raise HTTPException(404, "Observation not found")
-    if _chroma is not None:
-        try:
-            await _chroma.delete_obs(obs_id)
-        except Exception as exc:
-            log.warning("retract_vector_delete_failed", obs_id=obs_id, error=str(exc))
     return JSONResponse({"obs_id": obs_id, "retracted": True})
 
 
@@ -331,7 +294,7 @@ async def rebuild_index(_: None = Depends(_require_auth)) -> JSONResponse:
         raise HTTPException(503, "Storage not available")
     try:
         indexer = VaultIndexer(
-            db=_db, graph=_graph, vector=_chroma, vault_path=SUPERMEM_VAULT_PATH
+            db=_db, graph=_graph, vector=_vector, vault_path=SUPERMEM_VAULT_PATH
         )
         count = await asyncio.wait_for(indexer.walk(), timeout=300)
         return JSONResponse({"status": "ok", "files_indexed": count})

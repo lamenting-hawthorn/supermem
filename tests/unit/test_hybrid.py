@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 
 import pytest
@@ -51,6 +52,33 @@ class _FakeGraph(_FakeRanked):
         return RetrievalResult(obs_ids=new_ids, source_tier=self._tier)
 
 
+class _RecordingGraph(_FakeGraph):
+    """Graph fake that records expansion calls."""
+
+    def __init__(self, tier: int, ranked: list[int]):
+        super().__init__(tier, ranked)
+        self.calls: list[dict[str, object]] = []
+
+    async def expand_from(
+        self,
+        seed_obs_ids: list[int],
+        exclude_ids: set[int] | None = None,
+        hops: int = 2,
+        limit: int = 20,
+    ) -> RetrievalResult:
+        self.calls.append(
+            {
+                "seed_obs_ids": list(seed_obs_ids),
+                "exclude_ids": set(exclude_ids or set()),
+                "hops": hops,
+                "limit": limit,
+            }
+        )
+        return await super().expand_from(
+            seed_obs_ids=seed_obs_ids, exclude_ids=exclude_ids, hops=hops, limit=limit
+        )
+
+
 @pytest_asyncio.fixture
 async def db(tmp_path: Path) -> DatabaseManager:
     d = DatabaseManager(tmp_path / "hybrid_test.db")
@@ -76,7 +104,7 @@ def chroma() -> ChromaManager:
 async def retriever(
     db: DatabaseManager, graph: KuzuGraphManager, chroma: ChromaManager
 ) -> HybridRetriever:
-    return HybridRetriever(db=db, graph=graph, chroma=chroma)
+    return HybridRetriever(db=db, graph=graph, vector=chroma)
 
 
 @pytest.mark.asyncio
@@ -280,11 +308,142 @@ async def test_graph_enrichment_appends_behind_fused_ordering(
     b = await db.write_observation("fused seed observation beta")
     related = await db.write_observation("graph-expanded neighbour gamma")
     retriever._fts = _FakeRanked(1, [b, a])
-    retriever._graph_retriever = _FakeGraph(2, [related, b])
+    graph = _RecordingGraph(2, [related, b])
+    retriever._graph_retriever = graph
 
     result = await retriever.search("seed observations", tier_limit=2)
 
-    # Graph neighbours append after the fused ranking; already-fused ids dedup.
+    # Graph fills only spare page capacity (20 - 2 fused seeds here); neighbours
+    # append after the fused ranking and already-fused ids dedup.
+    assert graph.calls[0]["limit"] == 18
     assert result.obs_ids == [b, a, related]
     assert result.metadata["tiers"] == ["fts", "graph"]
     assert result.source_tier == 2
+
+
+@pytest.mark.asyncio
+async def test_graph_skipped_and_not_attributed_when_fused_fills_limit(
+    db: DatabaseManager, retriever: HybridRetriever
+) -> None:
+    first = await db.write_observation("graph capacity alpha")
+    second = await db.write_observation("graph capacity beta")
+    third = await db.write_observation("graph capacity gamma")
+    retriever._fts = _FakeRanked(1, [first, second])
+    retriever._vector = _FakeRanked(3, [third])
+    graph = _RecordingGraph(2, [first, second, third])
+    retriever._graph_retriever = graph
+
+    result = await retriever.search("graph capacity", tier_limit=3, limit=2)
+
+    assert graph.calls == []
+    assert len(result.obs_ids) == 2
+    assert "graph" not in result.metadata["tiers"]
+    assert result.source_tier != 2
+
+
+@pytest.mark.asyncio
+async def test_graph_not_attributed_when_all_graph_neighbors_inactive(
+    db: DatabaseManager, retriever: HybridRetriever
+) -> None:
+    seed = await db.write_observation("graph inactive seed")
+    retracted = await db.write_observation("graph inactive retracted neighbour")
+    expired = await db.write_observation("graph inactive expired neighbour")
+    await db.retract_observation(retracted, reason="superseded")
+    await db.expire_observation(expired, time.time() - 1)
+    retriever._fts = _FakeRanked(1, [seed])
+    graph = _RecordingGraph(2, [retracted, expired])
+    retriever._graph_retriever = graph
+
+    result = await retriever.search("graph inactive", tier_limit=2, limit=5)
+
+    assert graph.calls
+    assert result.obs_ids == [seed]
+    assert "graph" not in result.metadata["tiers"]
+    assert result.source_tier == 1
+
+
+@pytest.mark.asyncio
+async def test_search_modes_isolate_channels(
+    db: DatabaseManager, retriever: HybridRetriever
+) -> None:
+    fts_hit = await db.write_observation("mode isolation fts hit")
+    vector_hit = await db.write_observation("mode isolation vector hit")
+    graph_hit = await db.write_observation("mode isolation graph hit")
+    retriever._fts = _FakeRanked(1, [fts_hit])
+    retriever._vector = _FakeRanked(3, [vector_hit])
+    graph = _RecordingGraph(2, [graph_hit])
+    retriever._graph_retriever = graph
+
+    fts_only = await retriever.search("mode isolation", search_mode="fts_only")
+    assert fts_only.obs_ids == [fts_hit]
+    assert fts_only.metadata["tiers"] == ["fts"]
+
+    vector_only = await retriever.search("mode isolation", search_mode="vector_only")
+    assert vector_only.obs_ids == [vector_hit]
+    assert vector_only.metadata["tiers"] == ["vector"]
+
+    fused = await retriever.search("mode isolation", search_mode="fts_vector")
+    assert fused.obs_ids == [fts_hit, vector_hit]
+    assert fused.metadata["tiers"] == ["fts", "vector"]
+    assert graph.calls == []
+
+    with pytest.raises(ValueError, match="Unknown search_mode"):
+        await retriever.search("mode isolation", search_mode="graph_only")
+
+
+@pytest.mark.asyncio
+async def test_bitemporal_as_of_and_valid_at_filtering(
+    db: DatabaseManager, retriever: HybridRetriever
+) -> None:
+    now = time.time()
+    past_observed = await db.write_observation(
+        "bitemporal omega observed in the past", observed_at=now - 200
+    )
+    future_observed = await db.write_observation(
+        "bitemporal omega observed in the future", observed_at=now + 200
+    )
+
+    as_of_result = await retriever.search("bitemporal omega", as_of=now)
+    assert past_observed in as_of_result.obs_ids
+    assert future_observed not in as_of_result.obs_ids
+
+    historical = await db.write_observation(
+        "bitemporal window historical fact",
+        valid_from=now - 300,
+        valid_until=now - 200,
+    )
+    assert historical not in (await retriever.search("bitemporal window")).obs_ids
+    valid_at_result = await retriever.search("bitemporal window", valid_at=now - 250)
+    assert historical in valid_at_result.obs_ids
+
+
+@pytest.mark.asyncio
+async def test_confidence_and_sensitivity_filtering(
+    db: DatabaseManager, retriever: HybridRetriever
+) -> None:
+    public = await db.write_observation(
+        "lifecycle gamma public fact", confidence=0.9, sensitivity="public"
+    )
+    low_confidence = await db.write_observation(
+        "lifecycle gamma low confidence fact", confidence=0.2, sensitivity="public"
+    )
+    restricted = await db.write_observation(
+        "lifecycle gamma restricted fact", confidence=0.9, sensitivity="restricted"
+    )
+    # Vector candidates have no backend-side lifecycle predicate in the current
+    # vector API, so the post-fusion authority filter must enforce these bounds.
+    retriever._vector = _FakeRanked(3, [low_confidence, restricted, public])
+
+    result = await retriever.search(
+        "lifecycle gamma",
+        tier_limit=3,
+        min_confidence=0.5,
+        max_sensitivity="normal",
+    )
+
+    assert public in result.obs_ids
+    assert low_confidence not in result.obs_ids
+    assert restricted not in result.obs_ids
+
+    with pytest.raises(ValueError, match="Unknown sensitivity level"):
+        await retriever.search("lifecycle gamma", max_sensitivity="top-secret")

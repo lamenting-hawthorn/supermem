@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import time
@@ -11,12 +12,28 @@ from typing import Any
 import aiosqlite
 
 from supermem.config import SUPERMEM_DB_PATH, SUPERMEM_OBS_TTL_DAYS
-from supermem.core.storage import BaseStorage
-from supermem.errors import StorageError
+from supermem.errors import ConflictError, StorageError
 from supermem.logging import get_logger
 from supermem.privacy import PrivacyFilter
 
 log = get_logger(__name__)
+
+SENSITIVITY_LEVELS: tuple[str, ...] = (
+    "public",
+    "normal",
+    "sensitive",
+    "restricted",
+    "private",
+)
+
+
+def allowed_sensitivities(max_sensitivity: str) -> tuple[str, ...]:
+    """Return sensitivity levels visible at or below ``max_sensitivity``."""
+    try:
+        return SENSITIVITY_LEVELS[: SENSITIVITY_LEVELS.index(max_sensitivity) + 1]
+    except ValueError as exc:
+        raise ValueError(f"Unknown sensitivity level: {max_sensitivity!r}") from exc
+
 
 _SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -49,7 +66,10 @@ CREATE TABLE IF NOT EXISTS observations (
     trust_level     TEXT    NOT NULL DEFAULT 'unknown',
     sensitivity     TEXT    NOT NULL DEFAULT 'normal',
     status          TEXT    NOT NULL DEFAULT 'active',
-    expires_at      REAL
+    expires_at      REAL,
+    slot_key        TEXT,
+    replaces_obs_id INTEGER REFERENCES observations(id) ON DELETE SET NULL,
+    superseded_by   INTEGER REFERENCES observations(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS summaries (
@@ -88,7 +108,7 @@ CREATE INDEX IF NOT EXISTS idx_observations_hash ON observations(content_hash);
 """
 
 
-class DatabaseManager(BaseStorage):
+class DatabaseManager:
     """
     SQLite-backed storage with FTS5 full-text search.
 
@@ -104,6 +124,7 @@ class DatabaseManager(BaseStorage):
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: aiosqlite.Connection | None = None
         self._last_purge: float = 0.0
+        self._write_lock = asyncio.Lock()
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -127,12 +148,19 @@ class DatabaseManager(BaseStorage):
                 "trust_level": "ALTER TABLE observations ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'unknown'",
                 "sensitivity": "ALTER TABLE observations ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal'",
                 "status": "ALTER TABLE observations ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+                "slot_key": "ALTER TABLE observations ADD COLUMN slot_key TEXT",
+                "replaces_obs_id": "ALTER TABLE observations ADD COLUMN replaces_obs_id INTEGER REFERENCES observations(id) ON DELETE SET NULL",
+                "superseded_by": "ALTER TABLE observations ADD COLUMN superseded_by INTEGER REFERENCES observations(id) ON DELETE SET NULL",
             }
             async with conn.execute("PRAGMA table_info(observations)") as cur:
                 existing_columns = {row[1] for row in await cur.fetchall()}
             for column, ddl in migration_ddls.items():
                 if column not in existing_columns:
                     await conn.execute(ddl)
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_observations_slot_key "
+                "ON observations(slot_key)"
+            )
             await conn.commit()
             # Purge expired observations on startup (lazy cleanup)
             await self._purge_expired()
@@ -144,10 +172,11 @@ class DatabaseManager(BaseStorage):
 
     @staticmethod
     def _active_clause(alias: str = "observations") -> str:
-        """WHERE fragment for rows that are active, unexpired, and effective now.
+        """WHERE fragment for rows active, unexpired, and effective at one time.
 
-        Binds two ``now`` parameters (unixepoch floats) in order:
-        one for the TTL check and one for the validity window.
+        Binds three timestamp parameters in order: TTL expiry, validity start,
+        and validity end. ``_lifecycle_filter_sql`` supplies the same
+        ``check_time`` for each parameter; existing callers pass current time.
         """
         return (
             f"{alias}.status = 'active'"
@@ -155,6 +184,32 @@ class DatabaseManager(BaseStorage):
             f" AND ({alias}.valid_from IS NULL OR {alias}.valid_from <= ?)"
             f" AND ({alias}.valid_until IS NULL OR {alias}.valid_until > ?)"
         )
+
+    @staticmethod
+    def _lifecycle_filter_sql(
+        alias: str,
+        *,
+        as_of: float | None,
+        valid_at: float | None,
+        min_confidence: float | None,
+        max_sensitivity: str | None,
+    ) -> tuple[str, list[Any]]:
+        """Build lifecycle SQL and parameters for temporal/security filtering."""
+        check_time = valid_at if valid_at is not None else time.time()
+        sql = DatabaseManager._active_clause(alias)
+        params: list[Any] = [check_time, check_time, check_time]
+        if as_of is not None:
+            sql += f" AND COALESCE({alias}.observed_at, {alias}.created_at) <= ?"
+            params.append(as_of)
+        if min_confidence is not None:
+            sql += f" AND {alias}.confidence >= ?"
+            params.append(min_confidence)
+        if max_sensitivity is not None:
+            allowed = allowed_sensitivities(max_sensitivity)
+            placeholders = ",".join("?" for _ in allowed)
+            sql += f" AND {alias}.sensitivity IN ({placeholders})"
+            params.extend(allowed)
+        return sql, params
 
     async def set_validity_window(
         self,
@@ -179,6 +234,46 @@ class DatabaseManager(BaseStorage):
             return updated
         except Exception as exc:
             raise StorageError(f"set_validity_window failed: {exc}") from exc
+
+    async def expire_observation(self, obs_id: int, expires_at: float) -> bool:
+        """Force an observation's expiry timestamp.
+
+        Completes the lifecycle-administration family alongside retraction,
+        archiving, and validity windows: retrieval visibility treats the row
+        as expired once ``expires_at`` is in the past. Returns False if no
+        observation with that id exists.
+        """
+        conn = await self._ensure_init()
+        try:
+            async with conn.execute(
+                "UPDATE observations SET expires_at = ? WHERE id = ?",
+                (expires_at, obs_id),
+            ) as cur:
+                updated = cur.rowcount > 0
+            await conn.commit()
+            return updated
+        except Exception as exc:
+            raise StorageError(f"expire_observation failed: {exc}") from exc
+
+    async def set_observed_at_for_source(
+        self, source_id: str, observed_at: float
+    ) -> int:
+        """Backdate the observed-at timestamp for every observation of a source.
+
+        Used when imported historical content carries its own observation time
+        that is only known after ingestion. Returns the number of rows updated.
+        """
+        conn = await self._ensure_init()
+        try:
+            async with conn.execute(
+                "UPDATE observations SET observed_at = ? WHERE source_id = ?",
+                (observed_at, source_id),
+            ) as cur:
+                updated = cur.rowcount
+            await conn.commit()
+            return updated
+        except Exception as exc:
+            raise StorageError(f"set_observed_at_for_source failed: {exc}") from exc
 
     async def maybe_purge_expired(self, throttle_seconds: int = 300) -> int:
         """Delete expired observations, at most once per throttle window.
@@ -310,18 +405,7 @@ class DatabaseManager(BaseStorage):
     async def __aexit__(self, *_: Any) -> None:
         await self.close()
 
-    # ── BaseStorage interface ─────────────────────────────────────────────────
-
-    async def write(self, record: dict) -> int:
-        """Generic write — routes to the correct table via record['_table'] key."""
-        table = record.pop("_table", "observations")
-        if table == "observations":
-            return await self.write_observation(**record)
-        raise StorageError(f"Unknown table: {table}")
-
-    async def read(self, id: int) -> dict | None:
-        obs = await self.get_observations([id])
-        return obs[0] if obs else None
+    # ── Hard delete and liveness ────────────────────────────────────────────
 
     async def delete(self, id: int) -> bool:
         conn = await self._ensure_init()
@@ -374,6 +458,36 @@ class DatabaseManager(BaseStorage):
         except Exception as exc:
             raise StorageError(f"close_session failed: {exc}") from exc
 
+    async def list_recent_sessions(self, limit: int = 20) -> list[dict]:
+        """Return recent sessions with counts of observations whose status is active.
+
+        This is the management/dashboard view: ``active`` here is the stored
+        lifecycle status, not a retrieval-visibility predicate. Retrieval
+        visibility additionally applies expiry and effective-time windows.
+        """
+        conn = await self._ensure_init()
+        try:
+            async with conn.execute(
+                """WITH recent_sessions AS (
+                       SELECT id, started_at, ended_at, summary
+                       FROM sessions
+                       ORDER BY started_at DESC, id DESC
+                       LIMIT ?
+                   )
+                   SELECT s.id, s.started_at, s.ended_at, s.summary,
+                          COUNT(o.id) AS obs_count
+                   FROM recent_sessions s
+                   LEFT JOIN observations o
+                     ON o.session_id = s.id AND o.status = 'active'
+                   GROUP BY s.id
+                   ORDER BY s.started_at DESC, s.id DESC""",
+                (limit,),
+            ) as cur:
+                rows = await cur.fetchall()
+            return [dict(row) for row in rows]
+        except Exception as exc:
+            raise StorageError(f"list_recent_sessions failed: {exc}") from exc
+
     # ── Observations ──────────────────────────────────────────────────────────
 
     async def write_observation(
@@ -393,6 +507,7 @@ class DatabaseManager(BaseStorage):
         trust_level: str = "unknown",
         sensitivity: str = "normal",
         status: str = "active",
+        slot_key: str | None = None,
     ) -> int:
         content = PrivacyFilter.strip(content)
         if not content:
@@ -402,6 +517,7 @@ class DatabaseManager(BaseStorage):
         conn = await self._ensure_init()
         content_hash = hashlib.sha256(content.encode()).hexdigest()
         confidence = max(0.0, min(confidence, 1.0))
+        await self._write_lock.acquire()
         try:
             # BEGIN IMMEDIATE takes the write lock up front so the dedup check
             # and the insert are atomic — two concurrent writers can no longer
@@ -412,7 +528,8 @@ class DatabaseManager(BaseStorage):
                    WHERE content_hash = ? AND session_id IS ? AND type = ?
                      AND source_id IS ? AND source_span IS ? AND observed_at IS ?
                      AND valid_from IS ? AND valid_until IS ? AND confidence = ?
-                     AND trust_level = ? AND sensitivity = ? AND status = ?""",
+                     AND trust_level = ? AND sensitivity = ? AND status = ?
+                     AND slot_key IS ?""",
                 (
                     content_hash,
                     session_id,
@@ -426,6 +543,7 @@ class DatabaseManager(BaseStorage):
                     trust_level,
                     sensitivity,
                     status,
+                    slot_key,
                 ),
             ) as cur:
                 existing = await cur.fetchone()
@@ -441,8 +559,8 @@ class DatabaseManager(BaseStorage):
                 """INSERT INTO observations
                    (session_id, content, content_hash, tier_used, latency_ms, tool_name,
                     type, source_id, source_span, observed_at, valid_from, valid_until,
-                    confidence, trust_level, sensitivity, status, expires_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    confidence, trust_level, sensitivity, status, expires_at, slot_key)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     content,
@@ -461,6 +579,7 @@ class DatabaseManager(BaseStorage):
                     sensitivity,
                     status,
                     expires_at,
+                    slot_key,
                 ),
             ) as cur:
                 obs_id = cur.lastrowid
@@ -474,6 +593,259 @@ class DatabaseManager(BaseStorage):
         except Exception as exc:
             await conn.rollback()
             raise StorageError(f"write_observation failed: {exc}") from exc
+        finally:
+            self._write_lock.release()
+
+    async def write_belief_update(
+        self,
+        content: str,
+        *,
+        session_id: int | None = None,
+        tier_used: int = 0,
+        latency_ms: float = 0.0,
+        tool_name: str = "unknown",
+        obs_type: str = "observation",
+        source_id: str | None = None,
+        source_span: str | None = None,
+        observed_at: float | None = None,
+        valid_from: float | None = None,
+        valid_until: float | None = None,
+        confidence: float = 1.0,
+        trust_level: str = "unknown",
+        sensitivity: str = "normal",
+        slot_key: str | None = None,
+        replaces_obs_id: int | None = None,
+        expected_obs_id: int | None = None,
+    ) -> tuple[int, list[int]]:
+        """Atomically write a revised belief and supersede its prior revision.
+
+        The CAS check, insertion, lifecycle supersession, FTS removal, and audit
+        records share one IMMEDIATE transaction. A stale expectation rolls the
+        whole transaction back without mutating the store.
+        """
+        content = PrivacyFilter.strip(content)
+        if not content:
+            raise StorageError(
+                "Refusing to persist empty or entirely private observation"
+            )
+        if expected_obs_id is not None and slot_key is None and replaces_obs_id is None:
+            raise ValueError("expected_obs_id requires slot_key or replaces_obs_id")
+        conn = await self._ensure_init()
+        content_hash = hashlib.sha256(content.encode()).hexdigest()
+        confidence = max(0.0, min(confidence, 1.0))
+        await self._write_lock.acquire()
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            active_for_slot: list[int] = []
+            if slot_key is not None:
+                async with conn.execute(
+                    """SELECT id FROM observations
+                       WHERE slot_key = ? AND status = 'active'
+                       ORDER BY id""",
+                    (slot_key,),
+                ) as cur:
+                    active_for_slot = [int(row[0]) for row in await cur.fetchall()]
+
+            if expected_obs_id is not None:
+                if slot_key is not None:
+                    current_id = active_for_slot[-1] if active_for_slot else None
+                    if current_id != expected_obs_id:
+                        await conn.rollback()
+                        raise ConflictError(
+                            "Stale belief revision: "
+                            f"expected {expected_obs_id}, current {current_id}"
+                        )
+                elif replaces_obs_id is not None:
+                    async with conn.execute(
+                        "SELECT status FROM observations WHERE id = ?",
+                        (replaces_obs_id,),
+                    ) as cur:
+                        target = await cur.fetchone()
+                    if (
+                        target is None
+                        or target[0] != "active"
+                        or replaces_obs_id != expected_obs_id
+                    ):
+                        await conn.rollback()
+                        raise ConflictError(
+                            "Stale belief revision: replacement target is no longer active"
+                        )
+
+            expires_at: float | None = None
+            if obs_type == "observation" and SUPERMEM_OBS_TTL_DAYS > 0:
+                expires_at = time.time() + SUPERMEM_OBS_TTL_DAYS * 86400
+            async with conn.execute(
+                """INSERT INTO observations
+                   (session_id, content, content_hash, tier_used, latency_ms,
+                    tool_name, type, source_id, source_span, observed_at,
+                    valid_from, valid_until, confidence, trust_level, sensitivity,
+                    status, expires_at, slot_key, replaces_obs_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    content,
+                    content_hash,
+                    tier_used,
+                    latency_ms,
+                    tool_name,
+                    obs_type,
+                    source_id,
+                    source_span,
+                    observed_at,
+                    valid_from,
+                    valid_until,
+                    confidence,
+                    trust_level,
+                    sensitivity,
+                    "active",
+                    expires_at,
+                    slot_key,
+                    replaces_obs_id,
+                ),
+            ) as cur:
+                new_id = int(cur.lastrowid)
+            await conn.execute(
+                "INSERT INTO content_fts (obs_id, content) VALUES (?, ?)",
+                (new_id, content),
+            )
+
+            prior_ids = [oid for oid in active_for_slot if oid != new_id]
+            if replaces_obs_id is not None and replaces_obs_id != new_id:
+                async with conn.execute(
+                    "SELECT status FROM observations WHERE id = ?",
+                    (replaces_obs_id,),
+                ) as cur:
+                    target = await cur.fetchone()
+                if (
+                    target is not None
+                    and target[0] == "active"
+                    and replaces_obs_id not in prior_ids
+                ):
+                    prior_ids.append(replaces_obs_id)
+
+            revision_ts = (
+                valid_from
+                if valid_from is not None
+                else (observed_at if observed_at is not None else time.time())
+            )
+            for prior_id in prior_ids:
+                reason = f"superseded_by:{new_id}"
+                if slot_key is not None:
+                    reason += f":slot:{slot_key}"
+                await conn.execute(
+                    """UPDATE observations
+                       SET status = 'superseded',
+                           valid_until = COALESCE(valid_until, ?),
+                           superseded_by = ?
+                       WHERE id = ?""",
+                    (revision_ts, new_id, prior_id),
+                )
+                await conn.execute(
+                    "DELETE FROM content_fts WHERE obs_id = ?", (prior_id,)
+                )
+                await conn.execute(
+                    "INSERT INTO retraction_audit (obs_id, reason) VALUES (?, ?)",
+                    (prior_id, reason),
+                )
+            await conn.commit()
+            log.info(
+                "belief_update_written",
+                obs_id=new_id,
+                superseded=len(prior_ids),
+                slot_key=slot_key,
+            )
+            return new_id, prior_ids
+        except ConflictError:
+            raise
+        except Exception as exc:
+            await conn.rollback()
+            raise StorageError(f"write_belief_update failed: {exc}") from exc
+        finally:
+            self._write_lock.release()
+
+    async def get_revision_history(self, obs_id: int) -> list[dict[str, Any]]:
+        """Return the full chronological revision chain containing ``obs_id``."""
+        conn = await self._ensure_init()
+
+        async def fetch(row_id: int) -> dict[str, Any] | None:
+            async with conn.execute(
+                """SELECT id, content, status, slot_key, replaces_obs_id,
+                          superseded_by, created_at, observed_at, valid_from,
+                          valid_until
+                   FROM observations WHERE id = ?""",
+                (row_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            return dict(row) if row is not None else None
+
+        current = await fetch(obs_id)
+        if current is None:
+            return []
+
+        oldest = current
+        seen = {obs_id}
+        while True:
+            async with conn.execute(
+                """SELECT id FROM observations
+                   WHERE superseded_by = ? ORDER BY id DESC LIMIT 1""",
+                (int(oldest["id"]),),
+            ) as cur:
+                parent = await cur.fetchone()
+            if parent is None or int(parent[0]) in seen:
+                break
+            parent_row = await fetch(int(parent[0]))
+            if parent_row is None:
+                break
+            seen.add(int(parent_row["id"]))
+            oldest = parent_row
+
+        history: list[dict[str, Any]] = []
+        current_id = int(oldest["id"])
+        seen.clear()
+        while current_id not in seen:
+            seen.add(current_id)
+            row = await fetch(current_id)
+            if row is None:
+                break
+            history.append(row)
+            next_id = row.get("superseded_by")
+            if next_id is None:
+                break
+            current_id = int(next_id)
+        return history
+
+    async def obs_ids_in_time_window(
+        self,
+        start_ts: float,
+        end_ts: float,
+        limit: int = 50,
+        *,
+        as_of: float | None = None,
+        valid_at: float | None = None,
+        min_confidence: float | None = None,
+        max_sensitivity: str | None = None,
+    ) -> list[int]:
+        """Return lifecycle-visible observations whose observed time is in a window."""
+        conn = await self._ensure_init()
+        lifecycle_sql, params = self._lifecycle_filter_sql(
+            "observations",
+            as_of=as_of,
+            valid_at=valid_at,
+            min_confidence=min_confidence,
+            max_sensitivity=max_sensitivity,
+        )
+        sql = (
+            "SELECT observations.id FROM observations WHERE "
+            + lifecycle_sql
+            + """ AND COALESCE(observations.observed_at, observations.created_at) >= ?
+               AND COALESCE(observations.observed_at, observations.created_at) <= ?
+               ORDER BY COALESCE(observations.observed_at, observations.created_at) DESC,
+                        observations.id DESC
+               LIMIT ?"""
+        )
+        async with conn.execute(sql, (*params, start_ts, end_ts, limit)) as cur:
+            rows = await cur.fetchall()
+        return [int(row[0]) for row in rows]
 
     @staticmethod
     def _sanitize_match_query(query: str) -> tuple[str, list[str]]:
@@ -598,36 +970,52 @@ class DatabaseManager(BaseStorage):
         n = len(cls._content_terms(terms)) or 1
         return max(1, -(-n // 2))
 
-    async def fts_search(self, query: str, limit: int = 20) -> list[int]:
-        """FTS5 keyword search. Returns observation IDs ranked by relevance.
+    async def fts_search_scored(
+        self,
+        query: str,
+        limit: int = 20,
+        *,
+        as_of: float | None = None,
+        valid_at: float | None = None,
+        min_confidence: float | None = None,
+        max_sensitivity: str | None = None,
+    ) -> list[tuple[int, float]]:
+        """FTS5 keyword search returning positive BM25 magnitude scores.
 
-        Multi-term queries require at least half the terms (min 2) to be
-        present in a candidate before it is returned — pure OR matching lets
-        one coincidental word drag unrelated documents into results, while
-        pure AND makes every noisy real-world query return nothing.
+        Rows are filtered by lifecycle before ranking is exposed. SQLite's
+        bm25() is negative (lower is better), so the returned score is the
+        positive relevance magnitude ``max(0.0, -bm25)``. Multi-term queries
+        require at least half the content-bearing terms to be present.
         """
+        lifecycle_sql, lifecycle_params = self._lifecycle_filter_sql(
+            "o",
+            as_of=as_of,
+            valid_at=valid_at,
+            min_confidence=min_confidence,
+            max_sensitivity=max_sensitivity,
+        )
         conn = await self._ensure_init()
         match_query, raw_terms = self._sanitize_match_query(query)
         if not match_query:
             return []
         try:
-            now = time.time()
             async with conn.execute(
-                """SELECT f.obs_id, o.content FROM content_fts f
+                """SELECT f.obs_id, o.content, bm25(content_fts)
+                   FROM content_fts f
                    JOIN observations o ON o.id = f.obs_id
                    WHERE content_fts MATCH ? AND """
-                + self._active_clause("o")
+                + lifecycle_sql
                 + """
                    ORDER BY rank
                    LIMIT ?""",
-                (match_query, now, now, now, limit * 3),
+                (match_query, *lifecycle_params, limit * 3),
             ) as cur:
                 rows = await cur.fetchall()
             min_coverage = self._min_coverage_for(raw_terms)
-            selected: list[int] = []
+            selected: list[tuple[int, float]] = []
             for row in rows:
                 if self._term_coverage(row[1], raw_terms) >= min_coverage:
-                    selected.append(row[0])
+                    selected.append((row[0], max(0.0, -float(row[2]))))
                     if len(selected) >= limit:
                         break
             return selected
@@ -636,22 +1024,115 @@ class DatabaseManager(BaseStorage):
             log.warning("fts_search_failed", error=str(exc), query=query)
             return []
 
-    async def active_obs_ids(self, ids: list[int]) -> list[int]:
-        """Return the subset of ids whose observations are still active."""
+    async def fts_search(
+        self,
+        query: str,
+        limit: int = 20,
+        *,
+        as_of: float | None = None,
+        valid_at: float | None = None,
+        min_confidence: float | None = None,
+        max_sensitivity: str | None = None,
+    ) -> list[int]:
+        """FTS5 keyword search. Returns observation IDs ranked by relevance."""
+        scored = await self.fts_search_scored(
+            query,
+            limit,
+            as_of=as_of,
+            valid_at=valid_at,
+            min_confidence=min_confidence,
+            max_sensitivity=max_sensitivity,
+        )
+        return [obs_id for obs_id, _score in scored]
+
+    async def active_obs_ids(
+        self,
+        ids: list[int],
+        *,
+        as_of: float | None = None,
+        valid_at: float | None = None,
+        min_confidence: float | None = None,
+        max_sensitivity: str | None = None,
+    ) -> list[int]:
+        """Return the lifecycle-visible subset of ids, preserving input order."""
+        lifecycle_sql, lifecycle_params = self._lifecycle_filter_sql(
+            "observations",
+            as_of=as_of,
+            valid_at=valid_at,
+            min_confidence=min_confidence,
+            max_sensitivity=max_sensitivity,
+        )
         if not ids:
             return []
         conn = await self._ensure_init()
         placeholders = ",".join("?" * len(ids))
-        now = time.time()
         async with conn.execute(
             f"SELECT id FROM observations WHERE id IN ({placeholders}) AND "
-            + self._active_clause()
-            + "",
-            (*ids, now, now, now),
+            + lifecycle_sql,
+            (*ids, *lifecycle_params),
         ) as cur:
             rows = await cur.fetchall()
         active = {row[0] for row in rows}
         return [obs_id for obs_id in ids if obs_id in active]
+
+    async def list_active_observations(
+        self,
+        *,
+        session_id: int | None = None,
+        obs_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict]:
+        """Return a paginated management view of status-active observations.
+
+        Like :meth:`list_recent_sessions`, this preserves the dashboard's
+        status-based meaning of active rather than applying the stricter
+        retrieval-visibility windows.
+        """
+        conn = await self._ensure_init()
+        where_clauses = ["status = 'active'"]
+        params: list[Any] = []
+        if session_id is not None:
+            where_clauses.append("session_id = ?")
+            params.append(session_id)
+        if obs_type is not None:
+            where_clauses.append("type = ?")
+            params.append(obs_type)
+        where = "WHERE " + " AND ".join(where_clauses)
+        params.extend((limit, offset))
+        try:
+            async with conn.execute(
+                "SELECT id, session_id, created_at, content, tier_used, latency_ms, type "
+                f"FROM observations {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                params,
+            ) as cur:
+                rows = await cur.fetchall()
+            return [dict(row) for row in rows]
+        except Exception as exc:
+            raise StorageError(f"list_active_observations failed: {exc}") from exc
+
+    async def find_active_observation_by_content(self, substring: str) -> dict | None:
+        """Oldest status-active observation whose content contains substring.
+
+        Management-style semantics: ``status = 'active'`` only — expiry and
+        validity windows are not applied, matching ``list_active_observations``.
+        Returns ``{"id": ..., "source_id": ...}`` or None when nothing matches.
+        """
+        conn = await self._ensure_init()
+        try:
+            async with conn.execute(
+                "SELECT id, source_id FROM observations "
+                "WHERE status = 'active' AND instr(content, ?) > 0 ORDER BY id LIMIT 1",
+                (substring,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return None
+            return {"id": row[0], "source_id": row[1]}
+        except Exception as exc:
+            raise StorageError(
+                f"find_active_observation_by_content failed: {exc}"
+            ) from exc
 
     async def get_observations(self, ids: list[int]) -> list[dict]:
         """Batch fetch full observation records by IDs."""
@@ -745,6 +1226,31 @@ class DatabaseManager(BaseStorage):
             await conn.commit()
         except Exception as exc:
             raise StorageError(f"upsert_entity failed: {exc}") from exc
+
+    async def list_entity_metadata(self) -> list[dict]:
+        """Return all entity-metadata rows as dicts, ordered by name."""
+        conn = await self._ensure_init()
+        try:
+            async with conn.execute(
+                "SELECT * FROM entity_metadata ORDER BY name"
+            ) as cur:
+                rows = await cur.fetchall()
+            return [dict(row) for row in rows]
+        except Exception as exc:
+            raise StorageError(f"list_entity_metadata failed: {exc}") from exc
+
+    async def delete_entity(self, name: str) -> bool:
+        """Delete an entity-metadata row by name. Returns False when absent."""
+        conn = await self._ensure_init()
+        try:
+            async with conn.execute(
+                "DELETE FROM entity_metadata WHERE name = ?", (name,)
+            ) as cur:
+                deleted = cur.rowcount > 0
+            await conn.commit()
+            return deleted
+        except Exception as exc:
+            raise StorageError(f"delete_entity failed: {exc}") from exc
 
     async def entities_for_obs_ids(self, obs_ids: list[int]) -> list[str]:
         """Look up entity names that appear in observations — for graph expansion seed."""

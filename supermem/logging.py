@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
-import os
 import sys
 from contextvars import ContextVar
 from typing import Any
 
 import structlog
+from supermem.config import SUPERMEM_LOG_FORMAT, SUPERMEM_LOG_LEVEL
 
 _correlation_id: ContextVar[str] = ContextVar("correlation_id", default="")
 
@@ -26,8 +26,8 @@ def _add_correlation_id(logger: Any, method: str, event_dict: dict) -> dict:
     return event_dict
 
 
-_LOG_LEVEL = os.getenv("SUPERMEM_LOG_LEVEL", "INFO").upper()
-_JSON_LOGS = os.getenv("SUPERMEM_LOG_FORMAT", "json").lower() == "json"
+_LOG_LEVEL = SUPERMEM_LOG_LEVEL
+_JSON_LOGS = SUPERMEM_LOG_FORMAT == "json"
 
 
 def _configure() -> None:

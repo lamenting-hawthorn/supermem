@@ -16,11 +16,17 @@ Each record's haystack sessions are rendered as Markdown under
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+# Converter output-version note recorded in manifest.json so generated
+# datasets are self-describing (bump when the emitted case/manifest schema
+# or conversion semantics change).
+CONVERTER_VERSION = "0.2"
 
 QUESTION_TYPES_WITH_DEFAULT = {
     "single-session-user",
@@ -97,10 +103,22 @@ def render_session_md(sessions: list, observed_epoch: float | None) -> str:
         for turn in session:
             if not isinstance(turn, dict):
                 continue
-            field = str(turn.get("field", "user"))
-            value = str(turn.get("value", "")).replace("\r\n", "\n").replace("\n", " ")
+            # Real LongMemEval turns are {"role","content"}; the legacy
+            # {"field","value"} shape is kept for hand-written fixtures.
+            field = str(turn.get("role") or turn.get("field", "user"))
+            value = str(turn.get("content") or turn.get("value") or "")
+            value = value.replace("\r\n", "\n").replace("\n", " ")
             lines.append(f"- {field}: {value}")
     return "\n".join(lines) + "\n"
+
+
+def evidence_turn_text(session: list) -> str:
+    """Content of the turns marked ``has_answer`` — the sharpest evidence."""
+    parts: list[str] = []
+    for turn in session if isinstance(session, list) else []:
+        if isinstance(turn, dict) and turn.get("has_answer"):
+            parts.append(str(turn.get("content") or turn.get("value") or ""))
+    return "\n".join(parts)
 
 
 def render_one_session_md(session: list, observed_epoch: float | None) -> str:
@@ -124,25 +142,30 @@ def evidence_indices(rec: dict, n_sessions: int) -> set[int]:
     return idxs or set(range(n_sessions))
 
 
-def evidence_needles(answer: str, evidence_text: str) -> list[str]:
+def evidence_needles(
+    answer: str, evidence_text: str, answer_turn_text: str = ""
+) -> list[str]:
     """Needles for retrieval recall: answer terms first, then distinctive
     evidence-session terms.
 
     LongMemEval answers are often paraphrastic — verbatim answer words verify
     rarely. When too few answer words appear literally in the evidence file,
-    fall back to the evidence session's own distinctive tokens, so the case
-    still measures 'did the evidence surface' rather than being vacuous.
+    fall back to the evidence session's own distinctive tokens (preferring
+    ``has_answer`` turn content), so the case still measures 'did the evidence
+    surface' rather than being vacuous.
     """
     needles = extract_must_include(answer, evidence_text.lower())
     if len(needles) >= 2:
         return needles[:5]
     seen = set(needles)
-    for word in content_words(evidence_text):
-        if len(word) >= 6 and word not in seen:
-            seen.add(word)
-            needles.append(word)
-            if len(needles) >= 5:
-                break
+    # Prefer distinctive tokens from has_answer turns, then the session text.
+    for source in (answer_turn_text, evidence_text):
+        for word in content_words(source):
+            if len(word) >= 6 and word not in seen:
+                seen.add(word)
+                needles.append(word)
+                if len(needles) >= 5:
+                    return needles[:5]
     return needles[:5]
 
 
@@ -168,6 +191,15 @@ def map_case_type(question_type: str | None) -> tuple[str, bool]:
     if qt == "temporal_reasoning":
         return "effective_interval", False
     return "exact_positive", False
+
+
+def _sha256_of(path: Path) -> str:
+    """Streaming SHA256 of the input file for manifest pinning."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def convert(
@@ -252,24 +284,51 @@ def convert(
             case_type, expect_empty = map_case_type(
                 question_type if isinstance(question_type, str) else None
             )
+            # Cleaned LongMemEval marks abstention via the question_id suffix
+            # (`*_abs`) rather than a distinct question_type.
+            if not expect_empty and str(rec.get("question_id", "")).endswith("_abs"):
+                case_type, expect_empty = "unknown_query", True
 
             expected: dict = {
                 "case_type": case_type,
+                # Original LongMemEval taxonomy, kept for per-type metric
+                # breakdowns (case_type is the coarser BM-0 mapping).
+                "question_type": question_type_key,
                 "must_include": [],
                 "must_exclude": [],
                 "expect_empty": expect_empty,
                 "source_uri": f"entities/{first_evidence}",
+                # Session-level recall oracle (the LongMemEval community
+                # convention): a hit is any result whose source_uri is one of
+                # the answer-bearing sessions. Verbatim needles stay as a
+                # secondary diagnostic only.
+                "source_uris": [
+                    f"entities/{f}" for j, f, _ in session_files if j in evidence_idx
+                ],
                 "phase": 1,
             }
             note: str | None = None
             if not expect_empty:
                 answer = rec.get("answer")
+                # Strip the observed_at frontmatter so needles come from real
+                # content, not generated metadata.
                 evidence_text = "\n".join(
-                    text for j, _f, text in session_files if j in evidence_idx
+                    "\n".join(
+                        line
+                        for line in text.splitlines()
+                        if not line.startswith(("observed_at:", "---"))
+                    )
+                    for j, _f, text in session_files
+                    if j in evidence_idx
+                )
+                answer_turn_text = "\n".join(
+                    evidence_turn_text(sessions[j])
+                    for j in evidence_idx
+                    if j < len(sessions)
                 )
                 needles = (
-                    evidence_needles(str(answer), evidence_text)
-                    if isinstance(answer, str)
+                    evidence_needles(str(answer), evidence_text, answer_turn_text)
+                    if answer is not None
                     else []
                 )
                 # must_include is matched case-sensitively by the oracle against
@@ -308,13 +367,24 @@ def convert(
             cases_lines.append(json.dumps(case, ensure_ascii=False))
             n_cases_out += 1
 
+    # Pin the conversion inputs so every generated dataset is
+    # self-describing: which source file, its content hash, when, and with
+    # which converter version (original vs cleaned LongMemEval scores are
+    # not comparable — the source identity is part of the number).
     manifest = {
-        "name": "longmemeval-subset",
-        "version": "0.1",
+        "name": outdir.name,
+        "version": "0.2",
         "description": "LongMemEval questions converted to BM-0 retrieval cases; sources are rendered session transcripts.",
         "mutations": [],
         "source": "LongMemEval (https://hqsiswiliam.github.io/longmemeval/) converted",
+        "source_dataset": input_path.name,
+        "source_sha256": _sha256_of(input_path),
+        "n_records_in": n_records_in,
         "n_cases": n_cases_out,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "converter": "benchmarks.adapters.longmemeval_convert",
+        "converter_version": CONVERTER_VERSION,
+        "question_type_counts": type_counts,
     }
 
     (outdir / "dataset.jsonl").write_text("\n".join(cases_lines), encoding="utf-8")

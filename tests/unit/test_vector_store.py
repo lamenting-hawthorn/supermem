@@ -12,12 +12,8 @@ import supermem.storage.vector as vector_mod
 import supermem.storage.vector_factory as factory
 import supermem.storage.vector_sqlite as vector_sqlite
 from supermem.config import DEFAULT_FASTEMBED_MODEL
-from supermem.storage.vector import (
-    ChromaManager,
-    format_identity,
-    parse_stored_identity,
-    resolve_embedder,
-)
+from supermem.storage.embedding import format_identity, parse_stored_identity
+from supermem.storage.vector import ChromaManager, resolve_embedder
 
 try:
     import chromadb  # noqa: F401
@@ -141,6 +137,23 @@ def test_env_base_url_accessor(monkeypatch: pytest.MonkeyPatch) -> None:
     assert config.embedding_base_url_from_env() == ""
 
 
+def test_get_embedder_uses_live_endpoint_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import supermem.storage.embedding as embedding
+
+    monkeypatch.setenv("SUPERMEM_EMBEDDING_PROVIDER", "local-endpoint")
+    monkeypatch.setenv("SUPERMEM_EMBEDDING_BASE_URL", "http://embedding.test/v1")
+    monkeypatch.setenv("SUPERMEM_EMBEDDING_MODEL", "test-embedding-model")
+
+    resolved = embedding.get_embedder()
+
+    assert resolved is not None
+    identity, embed_fn = resolved
+    assert identity == {"provider": "local-endpoint", "model": "test-embedding-model"}
+    assert embed_fn._base_url == "http://embedding.test/v1"
+
+
 # ── Vector backend parsing ───────────────────────────────────────────────────
 
 
@@ -204,6 +217,17 @@ def test_factory_explicit_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert isinstance(factory.create_vector_manager("chroma"), vector_mod.ChromaManager)
     assert factory.create_vector_manager("NONE").available is False
+
+
+def test_factory_selecting_chroma_emits_deprecation_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_backends(monkeypatch, None, object())
+
+    with pytest.warns(DeprecationWarning, match="Chroma vector backend is deprecated"):
+        mgr = factory.create_vector_manager("chroma")
+
+    assert isinstance(mgr, vector_mod.ChromaManager)
 
 
 def test_factory_explicit_backend_missing_is_unavailable(
@@ -315,3 +339,86 @@ async def test_chroma_search_shape_unaffected(
         assert isinstance(dist, float)
     await mgr.delete_by_source("note.md")
     assert await mgr.search("hello", limit=5) == []
+
+
+def test_vector_store_protocol_is_implemented_by_all_backends() -> None:
+    from supermem.core.vector_store import VectorStore
+    from supermem.storage.vector_factory import UnavailableVectorManager
+
+    assert isinstance(ChromaManager(), VectorStore)
+    assert isinstance(vector_sqlite.SqliteVecManager(), VectorStore)
+    assert isinstance(UnavailableVectorManager(), VectorStore)
+
+
+def test_hybrid_vector_constructor_uses_backend_neutral_name() -> None:
+    import inspect
+
+    from supermem.retrieval.hybrid import HybridRetriever
+    from supermem.retrieval.vector import VectorRetriever
+
+    hybrid_params = inspect.signature(HybridRetriever).parameters
+    vector_params = inspect.signature(VectorRetriever).parameters
+    assert "vector" in hybrid_params
+    assert "chroma" not in hybrid_params
+    assert "vector" in vector_params
+    assert "chroma" not in vector_params
+
+
+def test_vector_store_protocol_includes_bulk_upsert() -> None:
+    import inspect
+
+    from supermem.core.vector_store import VectorStore
+
+    assert callable(getattr(VectorStore, "upsert_many", None))
+    sig = inspect.signature(VectorStore.upsert_many)
+    assert "items" in sig.parameters
+
+
+@pytest.mark.asyncio
+async def test_chroma_upsert_many_stores_chunks_with_per_item_isolation(
+    enabled_chroma: None, tmp_path: Path
+) -> None:
+    mgr = ChromaManager(db_path=tmp_path / "chroma")
+    mgr.init()
+    assert mgr.available
+    await mgr.upsert_many(
+        [
+            (["alpha one", "alpha two"], 1, "a.md"),
+            (["beta three"], 2, "b.md"),
+        ]
+    )
+    results_a = await mgr.search("alpha", limit=5)
+    results_b = await mgr.search("beta", limit=5)
+    assert any(oid == 1 for oid, _ in results_a)
+    assert any(oid == 2 for oid, _ in results_b)
+
+
+def test_unavailable_manager_upsert_many_is_noop() -> None:
+    import asyncio
+
+    from supermem.storage.vector_factory import UnavailableVectorManager
+
+    mgr = UnavailableVectorManager()
+    asyncio.run(mgr.upsert_many([(["x"], 1, "s.md")]))
+
+
+def test_vault_indexer_does_not_use_dynamic_attribute_lookup() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    source = (repo_root / "supermem/indexer/vault.py").read_text()
+    assert "getattr(" not in source
+
+
+def test_embedding_api_key_from_env_is_canonical_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from supermem.config import embedding_api_key_from_env
+
+    monkeypatch.delenv("SUPERMEM_EMBEDDING_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert embedding_api_key_from_env() == "local-not-required"
+
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    assert embedding_api_key_from_env() == "openai-key"
+
+    monkeypatch.setenv("SUPERMEM_EMBEDDING_API_KEY", "supermem-key")
+    assert embedding_api_key_from_env() == "supermem-key"

@@ -15,7 +15,12 @@ load_dotenv()
 
 # ── LLM provider ──────────────────────────────────────────────────────────────
 
-SUPERMEM_LLM_PROVIDER: str = os.getenv("SUPERMEM_LLM_PROVIDER", "openrouter").lower()
+
+def llm_provider_from_env() -> str:
+    return os.getenv("SUPERMEM_LLM_PROVIDER", "openrouter").strip().lower()
+
+
+SUPERMEM_LLM_PROVIDER: str = llm_provider_from_env()
 SUPERMEM_LLM_MODEL: str = os.getenv("SUPERMEM_LLM_MODEL", "")
 
 OPENROUTER_API_KEY: str = os.getenv("OPENROUTER_API_KEY", "")
@@ -120,6 +125,25 @@ SUPERMEM_EMBEDDING_BASE_URL: str = (
 # Optional API key for the local-endpoint provider (OpenRouter, hosted NIM,
 # etc.). Falls back to OPENAI_API_KEY at call time when unset.
 SUPERMEM_EMBEDDING_API_KEY: str = os.getenv("SUPERMEM_EMBEDDING_API_KEY") or ""
+
+
+def embedding_api_key_from_env() -> str:
+    """Canonical live resolution of the embedding-endpoint credential.
+
+    ``SUPERMEM_EMBEDDING_API_KEY`` wins, then the conventional
+    ``OPENAI_API_KEY`` for OpenAI-compatible hosted endpoints, then the
+    sentinel ``"local-not-required"`` for unauthenticated local endpoints.
+    Resolution is deliberately live (not the import-time constant above):
+    embedding clients are constructed lazily and tests/harnesses set the
+    environment after import.
+    """
+    return (
+        os.getenv("SUPERMEM_EMBEDDING_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or "local-not-required"
+    )
+
+
 # Asymmetric-retrieval providers (NVIDIA NIM, Voyage) require an
 # input_type="query"|"passage" hint for full retrieval accuracy — the model
 # applies a different encoding path per side. Set SUPERMEM_EMBEDDING_INPUT_TYPE=1
@@ -216,18 +240,59 @@ SUPERMEM_WORKER_HOST: str = os.getenv("SUPERMEM_WORKER_HOST", "127.0.0.1")
 
 # ── Retrieval ─────────────────────────────────────────────────────────────────
 
-SUPERMEM_MIN_RESULTS: int = int(os.getenv("SUPERMEM_MIN_RESULTS", "3"))
-# Tier 4 (LLM agent retrieval) is capped out of the default retrieval ladder;
-# enable explicitly via SUPERMEM_MAX_RETRIEVAL_TIER if ever desired.
+# Supported retrieval is capped at tier 3; this setting can only narrow the
+# lifecycle-aware ladder further. Tier 4 agent retrieval has been removed.
 SUPERMEM_MAX_RETRIEVAL_TIER: int = int(os.getenv("SUPERMEM_MAX_RETRIEVAL_TIER", "3"))
 SUPERMEM_DEFAULT_TIER_LIMIT: int = min(
     int(os.getenv("SUPERMEM_DEFAULT_TIER_LIMIT", "3")),
     SUPERMEM_MAX_RETRIEVAL_TIER,
 )
-# Whether Tier 4 (AgentRetriever) persists its unverified reply as an observation.
-# Off by default — agent replies are returned to the caller without being written.
-SUPERMEM_TIER4_PERSIST: bool = os.getenv("SUPERMEM_TIER4_PERSIST", "false").lower() in (
+
+
+def fusion_mode_from_env() -> str:
+    """Return the validated fusion mode selected by the environment."""
+    value = os.getenv("SUPERMEM_FUSION_MODE", "rrf").strip().lower()
+    if value not in ("rrf", "score_interp"):
+        raise ValueError(f"Unknown fusion mode: {value!r}")
+    return value
+
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+# Consumed once by supermem/logging.py at import time, matching its previous
+# inline reads exactly.
+
+SUPERMEM_LOG_LEVEL: str = os.getenv("SUPERMEM_LOG_LEVEL", "INFO").upper()
+SUPERMEM_LOG_FORMAT: str = os.getenv("SUPERMEM_LOG_FORMAT", "json").lower()
+
+# ── Reranker ──────────────────────────────────────────────────────────────────
+# supermem/retrieval/rerank.py copies these into its own mutable module
+# attributes at import time; tests and benchmark harnesses patch those
+# attributes, so the values must not be re-read from config at call time.
+
+SUPERMEM_RERANK_MODEL: str = os.getenv(
+    "SUPERMEM_RERANK_MODEL", "Xenova/ms-marco-MiniLM-L-6-v2"
+)
+SUPERMEM_RERANKER: bool = os.getenv("SUPERMEM_RERANKER", "false").strip().lower() in (
     "1",
     "true",
-    "yes",
 )
+
+# ── MCP transport ─────────────────────────────────────────────────────────────
+# Live helpers: the MCP entry point resolves transport settings when main()
+# runs, not at import time.
+
+
+def mcp_transport_from_env() -> str:
+    return os.getenv("MCP_TRANSPORT", "stdio").strip().lower()
+
+
+def mcp_host_from_env() -> str | None:
+    return os.getenv("MCP_HOST")
+
+
+def mcp_path_from_env() -> str:
+    return os.getenv("MCP_PATH", "/mcp/")
+
+
+def mcp_port_from_env() -> str:
+    return os.getenv("MCP_PORT", "")

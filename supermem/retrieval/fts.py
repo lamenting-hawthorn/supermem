@@ -32,22 +32,41 @@ class FTSRetriever(BaseRetriever):
     def available(self) -> bool:
         return True  # SQLite FTS5 always available
 
-    async def search(self, query: str, limit: int = 10) -> RetrievalResult:
+    async def search(
+        self,
+        query: str,
+        limit: int = 10,
+        *,
+        as_of: float | None = None,
+        valid_at: float | None = None,
+        min_confidence: float | None = None,
+        max_sensitivity: str | None = None,
+    ) -> RetrievalResult:
         t0 = self._now_ms()
         try:
-            obs_ids = await self._db.fts_search(query, limit=limit)
+            scored = await self._db.fts_search_scored(
+                query,
+                limit=limit,
+                as_of=as_of,
+                valid_at=valid_at,
+                min_confidence=min_confidence,
+                max_sensitivity=max_sensitivity,
+            )
             latency = self._now_ms() - t0
             log.debug(
                 "fts_search",
                 query=query,
-                found=len(obs_ids),
+                found=len(scored),
                 latency_ms=round(latency, 2),
             )
             return RetrievalResult(
-                obs_ids=obs_ids,
+                obs_ids=[oid for oid, _sc in scored],
                 source_tier=self.tier,
                 latency_ms=latency,
+                metadata={"scores": {oid: sc for oid, sc in scored}},
             )
+        except ValueError:
+            raise
         except Exception as exc:
             log.warning("fts_retriever_failed", error=str(exc))
             return RetrievalResult(

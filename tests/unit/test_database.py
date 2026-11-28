@@ -574,3 +574,259 @@ async def test_set_validity_window_missing_id_returns_false(
     db: DatabaseManager,
 ) -> None:
     assert await db.set_validity_window(999999, valid_from=0.0) is False
+
+
+@pytest.mark.asyncio
+async def test_list_recent_sessions_includes_active_observation_counts(
+    db: DatabaseManager,
+) -> None:
+    first = await db.create_session()
+    second = await db.create_session()
+    active_id = await db.write_observation("active row", session_id=second)
+    retracted_id = await db.write_observation("retracted row", session_id=second)
+    assert active_id != retracted_id
+    assert await db.retract_observation(retracted_id)
+
+    sessions = await db.list_recent_sessions(limit=10)
+
+    by_id = {row["id"]: row for row in sessions}
+    assert set(sessions[0]) == {"id", "started_at", "ended_at", "summary", "obs_count"}
+    assert by_id[first]["obs_count"] == 0
+    assert by_id[second]["obs_count"] == 1
+    assert sessions[0]["id"] == second
+
+
+@pytest.mark.asyncio
+async def test_list_active_observations_filters_and_paginates(
+    db: DatabaseManager,
+) -> None:
+    first_session = await db.create_session()
+    other_session = await db.create_session()
+    first_id = await db.write_observation(
+        "first observation", session_id=first_session, obs_type="note"
+    )
+    second_id = await db.write_observation(
+        "second observation", session_id=first_session, obs_type="observation"
+    )
+    other_id = await db.write_observation(
+        "other session", session_id=other_session, obs_type="note"
+    )
+    retracted_id = await db.write_observation(
+        "retracted observation", session_id=first_session, obs_type="note"
+    )
+    assert await db.retract_observation(retracted_id)
+
+    rows = await db.list_active_observations(
+        session_id=first_session, limit=10, offset=0
+    )
+
+    assert [row["id"] for row in rows] == [second_id, first_id]
+    assert rows[0]["content"] == "second observation"
+    assert set(rows[0]) == {
+        "id",
+        "session_id",
+        "created_at",
+        "content",
+        "tier_used",
+        "latency_ms",
+        "type",
+    }
+
+    notes = await db.list_active_observations(obs_type="note", limit=10, offset=0)
+    assert [row["id"] for row in notes] == [other_id, first_id]
+
+    page = await db.list_active_observations(
+        session_id=first_session, limit=1, offset=1
+    )
+    assert [row["id"] for row in page] == [first_id]
+
+
+@pytest.mark.asyncio
+async def test_management_views_include_status_active_rows_outside_retrieval_window(
+    db: DatabaseManager,
+) -> None:
+    session_id = await db.create_session()
+    now = time.time()
+    future_id = await db.write_observation(
+        "future retrieval window", session_id=session_id, valid_from=now + 3600
+    )
+    expired_id = await db.write_observation(
+        "expired retrieval window", session_id=session_id, valid_until=now - 1
+    )
+
+    assert await db.active_obs_ids([future_id, expired_id]) == []
+
+    sessions = await db.list_recent_sessions(limit=10)
+    session = next(row for row in sessions if row["id"] == session_id)
+    assert session["obs_count"] == 2
+
+    rows = await db.list_active_observations(session_id=session_id, limit=10, offset=0)
+    assert {row["id"] for row in rows} == {future_id, expired_id}
+
+
+# ── Entity metadata ownership round-trip ─────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_list_and_delete_entity_metadata_round_trip(
+    db: DatabaseManager,
+) -> None:
+    await db.upsert_entity("Alpha", "/vault/Alpha.md", wikilink_count=2)
+    await db.upsert_entity("Beta", "/vault/Beta.md")
+
+    rows = await db.list_entity_metadata()
+    names = {row["name"] for row in rows}
+    assert {"Alpha", "Beta"} <= names
+    alpha = next(row for row in rows if row["name"] == "Alpha")
+    assert alpha["file_path"] == "/vault/Alpha.md"
+
+    assert await db.delete_entity("Alpha") is True
+    rows = await db.list_entity_metadata()
+    assert "Alpha" not in {row["name"] for row in rows}
+    # Idempotent: deleting a missing row reports False and does not raise.
+    assert await db.delete_entity("Alpha") is False
+
+
+# ── Lifecycle/temporal metadata administration ───────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_expire_observation_sets_expiry_and_reports_existence(
+    db: DatabaseManager,
+) -> None:
+    obs_id = await db.write_observation("expire target fact")
+    assert await db.expire_observation(obs_id, 1.0) is True
+    assert await db.expire_observation(999999, 1.0) is False
+    # Expired rows are invisible to retrieval-active listing internals:
+    active = await db.active_obs_ids([obs_id])
+    assert active == []
+
+
+@pytest.mark.asyncio
+async def test_set_observed_at_for_source_updates_matching_rows(
+    db: DatabaseManager,
+) -> None:
+    first = await db.write_observation("sourced one", source_id="entities/x")
+    second = await db.write_observation("sourced two", source_id="entities/x")
+    other = await db.write_observation("other source", source_id="entities/y")
+
+    updated = await db.set_observed_at_for_source("entities/x", 1234.5)
+    assert updated == 2
+
+    rows = await db.get_observations([first, second, other])
+    by_id = {row["id"]: row for row in rows}
+    assert by_id[first]["observed_at"] == pytest.approx(1234.5)
+    assert by_id[second]["observed_at"] == pytest.approx(1234.5)
+    assert by_id[other]["observed_at"] != pytest.approx(1234.5)
+
+
+@pytest.mark.asyncio
+async def test_find_active_observation_by_content_matches_substring_status_only(
+    db: DatabaseManager,
+) -> None:
+    target = await db.write_observation(
+        "alpha needle beta", source_id="entities/target"
+    )
+    await db.write_observation("unrelated content")
+    retracted = await db.write_observation(
+        "needle in retracted", source_id="entities/gone"
+    )
+    await db.retract_observation(retracted, reason="test")
+
+    found = await db.find_active_observation_by_content("needle")
+    assert found is not None
+    # Oldest active match is returned; the retracted row never matches.
+    assert found["id"] == target
+    assert found["source_id"] == "entities/target"
+
+    assert await db.find_active_observation_by_content("no-such-text") is None
+
+
+# ── Scored FTS and first-class lifecycle filtering ────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_fts_search_scored_returns_positive_scores_ordered_descending(
+    db: DatabaseManager,
+) -> None:
+    first = await db.write_observation("zzqalpha ranking document one")
+    second = await db.write_observation("zzqalpha ranking document two")
+
+    scored = await db.fts_search_scored("zzqalpha ranking")
+
+    assert {obs_id for obs_id, _ in scored} == {first, second}
+    scores = [score for _obs_id, score in scored]
+    assert all(score >= 0.0 for score in scores)
+    assert scores == sorted(scores, reverse=True)
+
+
+@pytest.mark.asyncio
+async def test_fts_search_honors_bitemporal_and_lifecycle_filters(
+    db: DatabaseManager,
+) -> None:
+    now = time.time()
+    past = await db.write_observation(
+        "zzqbeta lifecycle past", observed_at=now - 200, confidence=0.9
+    )
+    future = await db.write_observation(
+        "zzqbeta lifecycle future", observed_at=now + 200, confidence=0.9
+    )
+    low_confidence = await db.write_observation(
+        "zzqbeta lifecycle uncertain", confidence=0.2
+    )
+    restricted = await db.write_observation(
+        "zzqbeta lifecycle restricted", sensitivity="restricted"
+    )
+    historical = await db.write_observation(
+        "zzqbeta lifecycle historical",
+        valid_from=now - 300,
+        valid_until=now - 200,
+    )
+
+    assert past in await db.fts_search("zzqbeta", as_of=now)
+    assert future not in await db.fts_search("zzqbeta", as_of=now)
+    assert low_confidence not in await db.fts_search("zzqbeta", min_confidence=0.5)
+    assert restricted not in await db.fts_search("zzqbeta", max_sensitivity="normal")
+    assert historical not in await db.fts_search("zzqbeta")
+    assert historical in await db.fts_search("zzqbeta", valid_at=now - 250)
+
+    with pytest.raises(ValueError, match="Unknown sensitivity level"):
+        await db.fts_search("zzqbeta", max_sensitivity="top-secret")
+
+
+@pytest.mark.asyncio
+async def test_active_obs_ids_honors_lifecycle_filters_and_preserves_order(
+    db: DatabaseManager,
+) -> None:
+    now = time.time()
+    public_high = await db.write_observation(
+        "zzqgamma public high", confidence=0.9, sensitivity="public"
+    )
+    restricted = await db.write_observation(
+        "zzqgamma restricted", confidence=0.9, sensitivity="restricted"
+    )
+    low_confidence = await db.write_observation(
+        "zzqgamma low", confidence=0.2, sensitivity="public"
+    )
+    future = await db.write_observation(
+        "zzqgamma future", confidence=0.9, observed_at=now + 100
+    )
+    historical = await db.write_observation(
+        "zzqgamma historical",
+        confidence=0.9,
+        valid_from=now - 300,
+        valid_until=now - 200,
+    )
+
+    ids = [future, restricted, low_confidence, public_high]
+    cutoff = time.time()
+    assert await db.active_obs_ids(
+        ids, as_of=cutoff, min_confidence=0.5, max_sensitivity="normal"
+    ) == [public_high]
+
+    ordered = await db.active_obs_ids([low_confidence, public_high, restricted])
+    assert ordered == [low_confidence, public_high, restricted]
+    assert await db.active_obs_ids([historical], valid_at=now - 250) == [historical]
+
+    with pytest.raises(ValueError, match="Unknown sensitivity level"):
+        await db.active_obs_ids([public_high], max_sensitivity="top-secret")

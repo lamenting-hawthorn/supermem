@@ -46,7 +46,7 @@ def vault(tmp_path: Path) -> Path:
 @pytest_asyncio.fixture
 async def retriever(db: DatabaseManager, graph: KuzuGraphManager) -> HybridRetriever:
     chroma = ChromaManager()
-    return HybridRetriever(db=db, graph=graph, chroma=chroma)
+    return HybridRetriever(db=db, graph=graph, vector=chroma)
 
 
 # ---------------------------------------------------------------------------

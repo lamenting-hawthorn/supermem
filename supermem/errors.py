@@ -36,6 +36,14 @@ class StorageError(SupermemError):
     )
 
 
+class ConflictError(StorageError):
+    """Raised when optimistic CAS detects a concurrent belief modification."""
+
+    recovery_hint = (
+        "Refresh the current belief revision and retry with the latest expected_obs_id."
+    )
+
+
 class VaultIndexError(SupermemError):
     """Raised when the VaultIndexer cannot read or parse a markdown file."""
 

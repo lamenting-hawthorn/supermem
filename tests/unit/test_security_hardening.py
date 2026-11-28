@@ -34,6 +34,7 @@ from memory_connectors.nuclino.parser import NuclinoParser
 from supermem.core.retriever import RetrievalResult
 from supermem.local_cited_memory import LocalCitedMemory, RetrievalQueryV1
 from supermem.retrieval.hybrid import HybridRetriever
+from supermem.composition import MemoryStores
 from supermem.storage.database import DatabaseManager
 import worker.app as worker_app
 
@@ -391,7 +392,12 @@ async def test_worker_observation_listing_excludes_retracted_rows(
         "retracted-canary", session_id=session_id
     )
     monkeypatch.setattr(worker_app, "_db", database)
-    monkeypatch.setattr(worker_app, "_chroma", None)
+    monkeypatch.setattr(worker_app, "_vector", None)
+    monkeypatch.setattr(
+        worker_app,
+        "_stores",
+        MemoryStores(db=database, graph=None, vector=None, retriever=None),
+    )
     monkeypatch.setattr(worker_app, "SUPERMEM_API_KEY", "configured-secret")
     auth = {"Authorization": "Bearer configured-secret"}
 
@@ -432,7 +438,7 @@ async def test_legacy_filter_text_is_not_embedded_in_fts_query(
     database = DatabaseManager(tmp_path / "filters.sqlite")
     await database.init()
     await database.write_observation("filtered canary fact")
-    retriever = HybridRetriever(db=database, graph=_UnavailableGraph(), chroma=None)
+    retriever = HybridRetriever(db=database, graph=_UnavailableGraph(), vector=None)
     filters_path = tmp_path / ".filters"
     filters_path.write_text("type:meeting")
     monkeypatch.setattr(primary_mcp, "FILTERS_PATH", str(filters_path))
@@ -468,7 +474,6 @@ async def test_remote_primary_tool_caps_retrieval_before_agent_tier(
     retriever.search.assert_awaited_once_with(
         query="fact",
         tier_limit=3,
-        min_results=primary_mcp.SUPERMEM_MIN_RESULTS,
     )
 
 
@@ -492,7 +497,6 @@ async def test_local_stdio_preserves_configured_retrieval_tier(
     retriever.search.assert_awaited_once_with(
         query="fact",
         tier_limit=3,
-        min_results=primary_mcp.SUPERMEM_MIN_RESULTS,
     )
 
 
@@ -514,7 +518,6 @@ async def test_remote_primary_tool_does_not_fall_through_to_agent(
     retriever.search.assert_awaited_once_with(
         query="unknown",
         tier_limit=3,
-        min_results=primary_mcp.SUPERMEM_MIN_RESULTS,
     )
 
 
@@ -532,7 +535,16 @@ async def test_remote_explicit_hybrid_tier_is_capped_before_agent(
     with _active_server_context(_http_request()) as ctx:
         await primary_mcp.supermem_hybrid.fn("unknown", 4, ctx)
 
-    retriever.search.assert_awaited_once_with(query="unknown", tier_limit=3)
+    retriever.search.assert_awaited_once_with(
+        query="unknown",
+        tier_limit=3,
+        as_of=None,
+        valid_at=None,
+        min_confidence=None,
+        max_sensitivity=None,
+        search_mode="hybrid",
+        fusion=None,
+    )
 
 
 @pytest.mark.asyncio
@@ -550,7 +562,16 @@ async def test_stdio_explicit_hybrid_tier_is_also_capped_before_agent(
     with _active_server_context(None) as ctx:
         await primary_mcp.supermem_hybrid.fn("unknown", 4, ctx)
 
-    retriever.search.assert_awaited_once_with(query="unknown", tier_limit=3)
+    retriever.search.assert_awaited_once_with(
+        query="unknown",
+        tier_limit=3,
+        as_of=None,
+        valid_at=None,
+        min_confidence=None,
+        max_sensitivity=None,
+        search_mode="hybrid",
+        fusion=None,
+    )
 
 
 @pytest.mark.asyncio
@@ -574,88 +595,21 @@ async def test_stdio_empty_retrieval_does_not_construct_an_agent(
     retriever.search.assert_awaited_once_with(
         query="unknown",
         tier_limit=3,
-        min_results=primary_mcp.SUPERMEM_MIN_RESULTS,
     )
 
 
-def test_legacy_http_wrapper_is_explicitly_disabled() -> None:
-    import mcp_server.http_server as legacy_wrapper
+def test_legacy_mcp_transport_wrappers_are_deleted() -> None:
+    import importlib
 
-    response = TestClient(legacy_wrapper.create_app()).post(
-        "/tools/use_memory_agent", json={"question": "hostile"}
-    )
-
-    assert response.status_code == 410
-    assert response.json()["detail"]["code"] == "legacy_transport_disabled"
-    assert not hasattr(legacy_wrapper, "use_memory_agent")
-
-
-def test_standalone_http_adapter_cannot_reach_agent() -> None:
-    import mcp_server.mcp_http_server as legacy_http
-
-    response = TestClient(legacy_http.create_app()).post("/mcp", json=_tool_call())
-
-    assert response.status_code == 200
-    assert response.json()["error"]["code"] == -32004
-    assert not hasattr(legacy_http, "run_memory_agent")
-    assert not hasattr(legacy_http, "Agent")
-
-
-def test_standalone_sse_adapter_cannot_reach_agent() -> None:
-    import mcp_server.mcp_sse_server as legacy_sse
-
-    response = TestClient(legacy_sse.create_app()).post("/message", json=_tool_call())
-
-    assert response.status_code == 200
-    assert response.json()["error"]["code"] == -32004
-    assert not hasattr(legacy_sse, "run_memory_agent")
-    assert not hasattr(legacy_sse, "Agent")
-
-
-@pytest.mark.parametrize(
-    ("module_name", "path"),
-    [
-        ("mcp_server.mcp_http_server", "/mcp"),
-        ("mcp_server.mcp_sse_server", "/message"),
-    ],
-)
-def test_retired_json_adapters_disable_without_parsing_request_body(
-    module_name: str, path: str
-) -> None:
-    module = __import__(module_name, fromlist=["create_app"])
-
-    with patch(
-        "starlette.requests.Request.json",
-        side_effect=AssertionError("retired transport must not parse request body"),
-    ) as parse_body:
-        response = TestClient(module.create_app()).post(
-            path,
-            content=b"{malformed-json",
-            headers={"Content-Type": "application/json"},
-        )
-
-    assert response.status_code == 200
-    assert response.json()["id"] is None
-    assert response.json()["error"]["code"] == -32004
-    parse_body.assert_not_called()
-
-
-def test_legacy_http_wrapper_disables_without_parsing_request_body() -> None:
-    import mcp_server.http_server as legacy_wrapper
-
-    with patch(
-        "starlette.requests.Request.json",
-        side_effect=AssertionError("retired transport must not parse request body"),
-    ) as parse_body:
-        response = TestClient(legacy_wrapper.create_app()).post(
-            "/tools/use_memory_agent",
-            content=b"{malformed-json",
-            headers={"Content-Type": "application/json"},
-        )
-
-    assert response.status_code == 410
-    assert response.json()["detail"]["code"] == "legacy_transport_disabled"
-    parse_body.assert_not_called()
+    repo_root = Path(__file__).resolve().parents[2]
+    for module_name in (
+        "mcp_server.http_server",
+        "mcp_server.mcp_http_server",
+        "mcp_server.mcp_sse_server",
+    ):
+        assert not (repo_root / f"{module_name.replace('.', '/')}.py").exists()
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(module_name)
 
 
 def test_retracted_and_deleted_bm0_sources_cannot_reach_agent_routes(
