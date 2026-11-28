@@ -824,8 +824,11 @@ class DatabaseManager:
         valid_at: float | None = None,
         min_confidence: float | None = None,
         max_sensitivity: str | None = None,
+        candidate_ids: list[int] | None = None,
     ) -> list[int]:
         """Return lifecycle-visible observations whose observed time is in a window."""
+        if candidate_ids is not None and not candidate_ids:
+            return []
         conn = await self._ensure_init()
         lifecycle_sql, params = self._lifecycle_filter_sql(
             "observations",
@@ -838,12 +841,20 @@ class DatabaseManager:
             "SELECT observations.id FROM observations WHERE "
             + lifecycle_sql
             + """ AND COALESCE(observations.observed_at, observations.created_at) >= ?
-               AND COALESCE(observations.observed_at, observations.created_at) <= ?
-               ORDER BY COALESCE(observations.observed_at, observations.created_at) DESC,
-                        observations.id DESC
-               LIMIT ?"""
+               AND COALESCE(observations.observed_at, observations.created_at) <= ?"""
         )
-        async with conn.execute(sql, (*params, start_ts, end_ts, limit)) as cur:
+        query_params: list[object] = [*params, start_ts, end_ts]
+        if candidate_ids is not None:
+            candidates = list(dict.fromkeys(candidate_ids))
+            placeholders = ",".join("?" for _ in candidates)
+            sql += f" AND observations.id IN ({placeholders})"
+            query_params.extend(candidates)
+        sql += """ ORDER BY COALESCE(observations.observed_at, observations.created_at) DESC,
+                        observations.id DESC"""
+        if candidate_ids is None:
+            sql += " LIMIT ?"
+            query_params.append(limit)
+        async with conn.execute(sql, tuple(query_params)) as cur:
             rows = await cur.fetchall()
         return [int(row[0]) for row in rows]
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -200,6 +201,71 @@ async def test_time_window_channel_end_to_end(
     assert outside not in result.obs_ids[:1]
     assert "time" in result.metadata["tiers"]
     assert "time_window" in result.metadata
+
+
+@pytest.mark.asyncio
+async def test_time_window_checks_all_content_candidates_without_recency_truncation(
+    db: DatabaseManager, graph: KuzuGraphManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_utc = datetime.now(timezone.utc)
+    today_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+    yesterday_start = today_start.timestamp() - 86400
+    yesterday_end = today_start.timestamp()
+
+    gold_ids: list[int] = []
+    for i in range(5):
+        gold_ids.append(
+            await db.write_observation(
+                f"alpha gold evidence {i}",
+                observed_at=yesterday_start + i * 60,
+            )
+        )
+    distractor_ids: list[int] = []
+    for i in range(35):
+        distractor_ids.append(
+            await db.write_observation(
+                f"alpha newer overlapping distractor {i} with shared padding",
+                observed_at=yesterday_start + 3600 + i * 60,
+            )
+        )
+
+    candidates = gold_ids + distractor_ids
+    limited_window = await db.obs_ids_in_time_window(
+        yesterday_start, yesterday_end, limit=30
+    )
+    assert gold_ids[0] not in limited_window  # setup reproduces the old bias
+
+    candidate_window = await db.obs_ids_in_time_window(
+        yesterday_start,
+        yesterday_end,
+        limit=30,
+        candidate_ids=candidates,
+    )
+    assert set(candidate_window) == set(candidates)
+    assert gold_ids[0] in candidate_window
+
+    retriever = HybridRetriever(db=db, graph=graph, vector=None)
+    original_window_query = db.obs_ids_in_time_window
+    captured_candidate_ids: list[list[int] | None] = []
+
+    async def spy_window_query(*args: Any, **kwargs: Any) -> list[int]:
+        candidate_ids = kwargs.get("candidate_ids")
+        assert candidate_ids is None or isinstance(candidate_ids, list)
+        captured_candidate_ids.append(candidate_ids)
+        return await original_window_query(*args, **kwargs)
+
+    monkeypatch.setattr(db, "obs_ids_in_time_window", spy_window_query)
+    result = await retriever.search(
+        "alpha yesterday",
+        tier_limit=1,
+        limit=5,
+        fusion="score_interp",
+        enable_time_channel=True,
+    )
+    assert captured_candidate_ids and captured_candidate_ids[0] is not None
+    assert gold_ids[0] in captured_candidate_ids[0]
+    assert gold_ids[0] in result.obs_ids
+    assert "time" in result.metadata["tiers"]
 
 
 @pytest.mark.asyncio

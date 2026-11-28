@@ -142,6 +142,7 @@ class TemporalRetriever(BaseRetriever):
         valid_at: float | None = None,
         min_confidence: float | None = None,
         max_sensitivity: str | None = None,
+        candidate_ids: list[int] | None = None,
     ) -> RetrievalResult:
         t0 = self._now_ms()
         try:
@@ -158,6 +159,7 @@ class TemporalRetriever(BaseRetriever):
                 valid_at=valid_at,
                 min_confidence=min_confidence,
                 max_sensitivity=max_sensitivity,
+                candidate_ids=candidate_ids,
             )
             return RetrievalResult(
                 obs_ids=ids,
