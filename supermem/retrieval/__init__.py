@@ -3,11 +3,13 @@
 from supermem.retrieval.fts import FTSRetriever
 from supermem.retrieval.graph import GraphRetriever
 from supermem.retrieval.vector import VectorRetriever
+from supermem.retrieval.temporal import TemporalRetriever
 from supermem.retrieval.hybrid import HybridRetriever
 
 __all__ = [
     "FTSRetriever",
     "GraphRetriever",
     "VectorRetriever",
+    "TemporalRetriever",
     "HybridRetriever",
 ]

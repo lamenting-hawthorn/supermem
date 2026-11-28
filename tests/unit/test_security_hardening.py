@@ -543,6 +543,7 @@ async def test_remote_explicit_hybrid_tier_is_capped_before_agent(
         min_confidence=None,
         max_sensitivity=None,
         search_mode="hybrid",
+        fusion=None,
     )
 
 
@@ -569,6 +570,7 @@ async def test_stdio_explicit_hybrid_tier_is_also_capped_before_agent(
         min_confidence=None,
         max_sensitivity=None,
         search_mode="hybrid",
+        fusion=None,
     )
 
 

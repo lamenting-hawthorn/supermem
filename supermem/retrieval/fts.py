@@ -44,7 +44,7 @@ class FTSRetriever(BaseRetriever):
     ) -> RetrievalResult:
         t0 = self._now_ms()
         try:
-            obs_ids = await self._db.fts_search(
+            scored = await self._db.fts_search_scored(
                 query,
                 limit=limit,
                 as_of=as_of,
@@ -56,13 +56,14 @@ class FTSRetriever(BaseRetriever):
             log.debug(
                 "fts_search",
                 query=query,
-                found=len(obs_ids),
+                found=len(scored),
                 latency_ms=round(latency, 2),
             )
             return RetrievalResult(
-                obs_ids=obs_ids,
+                obs_ids=[oid for oid, _sc in scored],
                 source_tier=self.tier,
                 latency_ms=latency,
+                metadata={"scores": {oid: sc for oid, sc in scored}},
             )
         except ValueError:
             raise

@@ -3,6 +3,8 @@
 Tools:
   use_memory_agent   — original tool, now routes through HybridRetriever first
   supermem_hybrid      — explicit tiered search with source_tier metadata
+  supermem_remember   — atomic belief revision with slot supersession
+  supermem_history    — inspect observation revision chains
   get_timeline       — chronological context around an observation
   get_observations   — batch fetch full observation content by IDs
   list_open_tasks    — local open-loop/task extraction
@@ -59,6 +61,7 @@ from supermem.config import (  # noqa: E402
     mcp_port_from_env,
     mcp_transport_from_env,
 )  # noqa: E402
+from supermem.errors import ConflictError  # noqa: E402
 from supermem.logging import get_logger, bind_request_id  # noqa: E402
 
 log = get_logger(__name__)
@@ -436,6 +439,7 @@ async def supermem_hybrid(
     min_confidence: float | None = None,
     max_sensitivity: str | None = None,
     search_mode: str = "hybrid",
+    fusion: str | None = None,
 ) -> dict[str, Any]:
     """
     Hybrid memory search (RRF-fused tiers) with digest-verifiable citations.
@@ -453,6 +457,7 @@ async def supermem_hybrid(
         min_confidence: Optional minimum observation confidence.
         max_sensitivity: Optional maximum visible sensitivity level.
         search_mode: hybrid, fts_only, vector_only, or fts_vector.
+        fusion: Optional fusion algorithm override (rrf or score_interp).
 
     Returns:
         Structured result (MCP ``structuredContent``): obs_ids, source_tier,
@@ -476,6 +481,7 @@ async def supermem_hybrid(
             min_confidence=min_confidence,
             max_sensitivity=max_sensitivity,
             search_mode=search_mode,
+            fusion=fusion,
         )
         obs_list = (
             await _ctx.retriever.get_observations(result.obs_ids)
@@ -503,6 +509,66 @@ async def supermem_hybrid(
     except Exception as exc:
         log.warning("supermem_hybrid_error", error=str(exc))
         return {"error": str(exc), "obs_ids": []}
+
+
+@mcp.tool
+async def supermem_remember(
+    content: str,
+    slot_key: str | None = None,
+    replaces_obs_id: int | None = None,
+    expected_obs_id: int | None = None,
+    confidence: float = 1.0,
+    sensitivity: str = "normal",
+    ctx: Context = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Atomically remember a belief revision with optional slot supersession.
+
+    ``slot_key`` identifies a mutable fact slot (for example ``user.editor``);
+    the new value atomically supersedes prior active values for that slot.
+    ``expected_obs_id`` is an optimistic CAS guard against stale concurrent
+    revisions. Vector synchronization is best-effort and never weakens the
+    authoritative SQLite lifecycle update.
+    """
+    denial = _guard_tool(ctx, "supermem_remember")
+    if denial:
+        return {"error": denial, "conflict": False}
+    if _ctx.stores is None:
+        return {"error": "Memory stores not initialised", "conflict": False}
+    try:
+        result = await _ctx.stores.write_observation_with_revision(
+            content,
+            slot_key=slot_key,
+            replaces_obs_id=replaces_obs_id,
+            expected_obs_id=expected_obs_id,
+            confidence=confidence,
+            sensitivity=sensitivity,
+        )
+        result["conflict"] = False
+        return result
+    except ConflictError as exc:
+        return {"error": str(exc), "conflict": True}
+    except Exception as exc:
+        log.warning("supermem_remember_error", error=str(exc))
+        return {"error": str(exc), "conflict": False}
+
+
+@mcp.tool
+async def supermem_history(
+    obs_id: int,
+    ctx: Context = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Return the complete revision chain containing an observation."""
+    denial = _guard_tool(ctx, "supermem_history")
+    if denial:
+        return {"error": denial, "obs_id": obs_id, "history": []}
+    if _ctx.db is None:
+        return {"error": "Database not initialised", "obs_id": obs_id, "history": []}
+    try:
+        history = await _ctx.db.get_revision_history(obs_id)
+        return {"obs_id": obs_id, "history": history}
+    except Exception as exc:
+        log.warning("supermem_history_error", obs_id=obs_id, error=str(exc))
+        return {"error": str(exc), "obs_id": obs_id, "history": []}
 
 
 @mcp.tool

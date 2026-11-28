@@ -1,12 +1,13 @@
-"""HybridRetriever — RRF-fused lifecycle-aware retrieval over tiers 1–3.
+"""HybridRetriever — lifecycle-aware calibrated retrieval over tiers 1–3.
 
-Content tiers (FTS5, vector) run concurrently and their ranked
-id-lists are fused with Reciprocal Rank Fusion (RRF). Lifecycle/authority
-filtering is applied AFTER fusion so retracted/superseded/archived/expired/
-out-of-validity rows can never surface regardless of where a tier ranked
-them. The Kuzu graph tier is not a query-ranked signal — it expands entity
-neighbours from seeds — so it stays as a post-fusion enrichment step that
-appends related ids behind the fused ranking.
+Content tiers (FTS5, vector) run concurrently and their ranked candidates are
+fused either with Reciprocal Rank Fusion or calibrated score interpolation.
+Lifecycle/authority filtering is applied after fusion so retracted,
+superseded, archived, expired, or out-of-validity rows can never surface
+regardless of where a tier ranked them. Explicit temporal expressions can add
+a bounded observed-time boost; duration questions are deliberately excluded.
+The Kuzu graph tier remains post-fusion enrichment rather than a ranked query
+signal.
 
 Tier 4 (raw-vault Agent) remains outside the fusion ladder: requests are
 capped at tier 3 and no agent fallback is invoked.
@@ -19,12 +20,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from supermem.config import SUPERMEM_MAX_RETRIEVAL_TIER
+from supermem.config import SUPERMEM_MAX_RETRIEVAL_TIER, fusion_mode_from_env
 from supermem.core.retriever import RetrievalResult
 from supermem.core.vector_store import VectorStore
 from supermem.logging import get_logger
+from supermem.retrieval.temporal import TemporalRetriever
 from supermem.storage.database import allowed_sensitivities
 
 if TYPE_CHECKING:
@@ -44,8 +46,12 @@ SEARCH_MODES: tuple[str, ...] = (
 )
 """Supported channel-selection modes for hybrid retrieval."""
 
+FUSION_MODES: tuple[str, ...] = ("rrf", "score_interp")
+"""Supported fusion algorithms."""
+
 _TIER_NAMES = {1: "fts", 2: "graph", 3: "vector"}
 _TIER_NUMBERS = {name: num for num, name in _TIER_NAMES.items()}
+_TIER_NUMBERS["time"] = 1
 
 
 def rrf_fuse(*ranked_lists: list[int]) -> list[int]:
@@ -66,15 +72,66 @@ def rrf_fuse(*ranked_lists: list[int]) -> list[int]:
     return sorted(scores, key=lambda oid: (-scores[oid], first_seen[oid]))
 
 
-class HybridRetriever:
-    """
-    Fuses the supported lifecycle-aware retrieval tiers with RRF.
+def score_interpolate(
+    fts_scored: list[tuple[int, float]],
+    vec_scored: list[tuple[int, float]],
+    *,
+    fts_weight: float = 0.5,
+    vec_weight: float = 0.5,
+    time_scored: list[tuple[int, float]] | None = None,
+    time_weight: float = 0.25,
+) -> list[int]:
+    """Fuse calibrated lexical/vector/time scores into one ranking.
 
-    Usage:
-        retriever = HybridRetriever(db=db, graph=graph, vector=vector_store)
-        result = await retriever.search("who is alice?", tier_limit=3)
-        obs = await retriever.get_observations(result.obs_ids)
+    BM25 magnitudes on tiny stores are dominated by IDF noise, so the lexical
+    leg is confidence-scaled by its best score before interpolation. Vector
+    cosine similarity and explicit time-window scores are already bounded;
+    they are clamped rather than rank-flattened. The exact formulas are
+    intentionally simple and deterministic for benchmark reproducibility.
     """
+    best_bm25 = max((s for _, s in fts_scored), default=0.0)
+    bm25_conf = min(best_bm25, 1.0) if best_bm25 > 0 else 0.0
+    fts_norm = (
+        {oid: (s / best_bm25) * bm25_conf for oid, s in fts_scored}
+        if best_bm25 > 0
+        else {}
+    )
+    vec_norm = {oid: max(0.0, min(1.0, s)) for oid, s in vec_scored}
+    time_norm = {oid: max(0.0, min(1.0, s)) for oid, s in (time_scored or [])}
+
+    first_seen: dict[int, int] = {}
+    for scored in (fts_scored, vec_scored, time_scored or []):
+        for oid, _score in scored:
+            if oid not in first_seen:
+                first_seen[oid] = len(first_seen)
+
+    combined = {
+        oid: vec_weight * vec_norm.get(oid, 0.0)
+        + fts_weight * fts_norm.get(oid, 0.0)
+        + (time_weight * time_norm.get(oid, 0.0) if time_scored else 0.0)
+        for oid in first_seen
+    }
+    return sorted(first_seen, key=lambda oid: (-combined[oid], first_seen[oid]))
+
+
+def _scored_pairs(result: RetrievalResult) -> list[tuple[int, float]]:
+    """Extract channel scores, falling back to reciprocal-rank test-double proxies."""
+    metadata = result.metadata if isinstance(result.metadata, dict) else {}
+    raw_scores = metadata.get("scores")
+    pairs: list[tuple[int, float]] = []
+    if isinstance(raw_scores, dict):
+        for rank, oid in enumerate(result.obs_ids, start=1):
+            value = raw_scores.get(oid, raw_scores.get(str(oid)))
+            if value is None:
+                value = 1.0 / rank
+            pairs.append((oid, float(value)))
+    else:
+        pairs = [(oid, 1.0 / rank) for rank, oid in enumerate(result.obs_ids, start=1)]
+    return pairs
+
+
+class HybridRetriever:
+    """Fuses the supported lifecycle-aware retrieval tiers."""
 
     def __init__(
         self,
@@ -90,8 +147,7 @@ class HybridRetriever:
         self._fts = FTSRetriever(db)
         self._graph_retriever = GraphRetriever(db, graph)
         self._vector = VectorRetriever(vector)
-
-    # ── Main entry point ──────────────────────────────────────────────────────
+        self._temporal = TemporalRetriever(db)
 
     async def search(
         self,
@@ -104,34 +160,22 @@ class HybridRetriever:
         valid_at: float | None = None,
         min_confidence: float | None = None,
         max_sensitivity: str | None = None,
+        fusion: str | None = None,
+        enable_time_channel: bool = True,
     ) -> RetrievalResult:
-        """
-        Search through supported tiers 1 → 3 with explicit channel selection.
-
-        - ``hybrid`` runs available content tiers and graph expansion;
-          ``fts_only`` and ``vector_only`` isolate one channel; ``fts_vector``
-          fuses FTS+vector without graph expansion.
-        - Lifecycle/bi-temporal filters are pushed into FTS and enforced
-          through the post-fusion authority filter for every channel.
-        - Graph expansion only fills spare capacity in the requested ``limit``
-          and is attribution-visible only when accepted neighbours survive the
-          lifecycle filter into the final result.
-        - Optional cross-encoder rerank (SUPERMEM_RERANKER=1) re-orders the
-          top fused candidates after the lifecycle filter; default OFF.
-        - Skips unavailable tiers (logs WARNING); graceful degradation.
-        """
+        """Search tiers 1–3 with explicit channel selection and fusion."""
         if search_mode not in SEARCH_MODES:
             raise ValueError(f"Unknown search_mode: {search_mode!r}")
+        resolved_fusion = (
+            fusion_mode_from_env() if fusion is None else fusion.strip().lower()
+        )
+        if resolved_fusion not in FUSION_MODES:
+            raise ValueError(f"Unknown fusion mode: {resolved_fusion!r}")
         if max_sensitivity is not None:
             allowed_sensitivities(max_sensitivity)
 
         tier_limit = min(tier_limit, SUPERMEM_MAX_RETRIEVAL_TIER)
         t0 = time.monotonic() * 1000
-
-        # ── Concurrent content tiers: FTS5 (+ Vector when selected) ─────────
-        # Fusion needs deeper candidate pools than the final k: evidence ranked
-        # 11-30 within a leg is otherwise invisible to RRF and can never surface
-        # in the fused top-`limit`.
         leg_limit = max(limit * 3, 30)
         run_fts = search_mode in ("hybrid", "fts_only", "fts_vector")
         run_vector = search_mode in ("hybrid", "vector_only", "fts_vector")
@@ -168,9 +212,6 @@ class HybridRetriever:
                     )
                 )
             else:
-                # Narrow test doubles implement only BaseRetriever.search. The
-                # post-fusion authority filter still enforces every lifecycle
-                # predicate, so omitting pushdown there cannot broaden results.
                 tasks.append(self._fts.search(query, limit=leg_limit))
             channels.append("fts")
 
@@ -192,7 +233,47 @@ class HybridRetriever:
 
         r1_ids = list(r1.obs_ids)
         r3_ids = list(r3.obs_ids)
-        fused_ids = rrf_fuse(r1_ids, r3_ids)
+        fts_scored = _scored_pairs(r1)
+        vec_scored = _scored_pairs(r3)
+
+        # ── Explicit temporal-window channel ─────────────────────────────────
+        # A named window is evidence narrowing, not recency decay. It boosts
+        # content-relevant rows inside the window; pure window rows surface only
+        # when both content channels are empty, avoiding unrelated-week noise.
+        time_scored: list[tuple[int, float]] = []
+        time_window: tuple[float, float] | None = None
+        if enable_time_channel and search_mode in ("hybrid", "fts_vector"):
+            temporal_result = await self._temporal.search(
+                query,
+                limit=leg_limit,
+                as_of=as_of,
+                valid_at=valid_at,
+                min_confidence=min_confidence,
+                max_sensitivity=max_sensitivity,
+            )
+            raw_window = temporal_result.metadata.get("time_window")
+            if raw_window is not None:
+                time_window = (float(raw_window[0]), float(raw_window[1]))
+                window_ids = list(temporal_result.obs_ids)
+                content_ids = set(r1_ids).union(r3_ids)
+                if content_ids:
+                    time_scored = [
+                        (oid, 1.0) for oid in window_ids if oid in content_ids
+                    ]
+                else:
+                    time_scored = [(oid, 0.5) for oid in window_ids]
+
+        if resolved_fusion == "score_interp":
+            fused_ids = score_interpolate(
+                fts_scored,
+                vec_scored,
+                time_scored=time_scored or None,
+            )
+        else:
+            ranked_lists = [r1_ids, r3_ids]
+            if time_scored:
+                ranked_lists.append([oid for oid, _score in time_scored])
+            fused_ids = rrf_fuse(*ranked_lists)
 
         # ── Lifecycle authority filter AFTER fusion ──────────────────────────
         fused_ids = await self._active_ids(
@@ -203,17 +284,9 @@ class HybridRetriever:
             max_sensitivity=max_sensitivity,
         )
 
-        # ── Optional local cross-encoder rerank (flag-gated, default OFF) ────
-        # Re-ranks the top fused candidates by query-document relevance.
-        # Never re-introduces filtered ids: it only reorders the active set.
         fused_ids, rerank_applied = await self._rerank_fused(query, fused_ids)
 
         # ── Graph enrichment (Tier 2): entity expansion from fused seeds ─────
-        # The graph tier does not rank by query relevance — it BFS-expands
-        # entities mentioned in seed observations — so it appends new ids
-        # behind the fused ordering rather than participating in RRF. It only
-        # runs when the fused content tiers leave capacity inside the caller's
-        # requested limit; otherwise expansion cannot affect the final page.
         graph_added: list[int] = []
         remaining = limit - len(fused_ids)
         if (
@@ -252,6 +325,8 @@ class HybridRetriever:
             contributing.append("fts")
         if final_set.intersection(r3_ids):
             contributing.append("vector")
+        if final_set.intersection(oid for oid, _score in time_scored):
+            contributing.append("time")
         if graph_added and final_set.intersection(graph_added):
             contributing.append("graph")
         if rerank_applied and final_ids:
@@ -261,12 +336,17 @@ class HybridRetriever:
             (_TIER_NUMBERS[name] for name in contributing if name in _TIER_NUMBERS),
             default=0,
         )
+        metadata: dict[str, Any] = {}
+        if time_window is not None:
+            metadata["time_window"] = [time_window[0], time_window[1]]
         return self._build(
             final_ids,
             highest_tier,
             t0,
             tiers=contributing,
             search_mode=search_mode,
+            fusion=resolved_fusion,
+            extra_metadata=metadata,
         )
 
     # ── Convenience pass-throughs ─────────────────────────────────────────────
@@ -297,20 +377,10 @@ class HybridRetriever:
         """Chronological context around an observation."""
         return await self._db.get_timeline(obs_id, window)
 
-    # ── Private ───────────────────────────────────────────────────────────────
-
     async def _rerank_fused(
         self, query: str, fused_ids: list[int]
     ) -> tuple[list[int], bool]:
-        """Re-rank fused candidates with the local cross-encoder (if enabled).
-
-        Flag-gated by ``SUPERMEM_RERANKER`` (default OFF) and by reranker
-        availability. Input is capped at ``RERANK_CAP`` (top 50) fused ids;
-        the remainder keeps fused order behind the reranked block. Returns
-        ``(reordered_ids, applied)`` — ``applied`` is True only when the
-        reranker actually ran, so metadata["tiers"] attribution stays truthful.
-        Never raises; degrades to the fused ordering on any failure.
-        """
+        """Re-rank fused candidates with the local cross-encoder if enabled."""
         import supermem.retrieval.rerank as _rerank
 
         if not _rerank.RERANKER_ENABLED or len(fused_ids) <= 1:
@@ -344,6 +414,8 @@ class HybridRetriever:
         tiers: list[str],
         *,
         search_mode: str,
+        fusion: str,
+        extra_metadata: dict[str, Any] | None = None,
     ) -> RetrievalResult:
         latency = time.monotonic() * 1000 - t0
         log.info(
@@ -352,11 +424,19 @@ class HybridRetriever:
             highest_tier=tier,
             tiers=tiers,
             search_mode=search_mode,
+            fusion=fusion,
             latency_ms=round(latency, 1),
         )
+        metadata: dict[str, Any] = {
+            "fusion": fusion,
+            "search_mode": search_mode,
+            "tiers": tiers,
+        }
+        if extra_metadata:
+            metadata.update(extra_metadata)
         return RetrievalResult(
             obs_ids=obs_ids,
             source_tier=tier,
             latency_ms=latency,
-            metadata={"fusion": "rrf", "search_mode": search_mode, "tiers": tiers},
+            metadata=metadata,
         )

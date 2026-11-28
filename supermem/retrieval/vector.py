@@ -36,7 +36,13 @@ class VectorRetriever(BaseRetriever):
             )
         try:
             results = await self._vector.search(query, limit=limit)
-            obs_ids = [oid for oid, _dist in results]
+            obs_ids = []
+            scores: dict[int, float] = {}
+            for oid, dist in results:
+                similarity = max(0.0, 1.0 - float(dist))
+                if oid not in scores:
+                    obs_ids.append(oid)
+                scores[oid] = max(scores.get(oid, 0.0), similarity)
             latency = self._now_ms() - t0
             log.debug(
                 "vector_search",
@@ -48,6 +54,7 @@ class VectorRetriever(BaseRetriever):
                 obs_ids=obs_ids,
                 source_tier=self.tier,
                 latency_ms=latency,
+                metadata={"scores": scores},
             )
         except Exception as exc:
             log.warning("vector_retriever_failed", error=str(exc))

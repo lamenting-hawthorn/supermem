@@ -248,6 +248,15 @@ SUPERMEM_DEFAULT_TIER_LIMIT: int = min(
     SUPERMEM_MAX_RETRIEVAL_TIER,
 )
 
+
+def fusion_mode_from_env() -> str:
+    """Return the validated fusion mode selected by the environment."""
+    value = os.getenv("SUPERMEM_FUSION_MODE", "rrf").strip().lower()
+    if value not in ("rrf", "score_interp"):
+        raise ValueError(f"Unknown fusion mode: {value!r}")
+    return value
+
+
 # ── Logging ───────────────────────────────────────────────────────────────────
 # Consumed once by supermem/logging.py at import time, matching its previous
 # inline reads exactly.

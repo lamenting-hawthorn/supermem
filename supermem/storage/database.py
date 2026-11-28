@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import time
@@ -11,7 +12,7 @@ from typing import Any
 import aiosqlite
 
 from supermem.config import SUPERMEM_DB_PATH, SUPERMEM_OBS_TTL_DAYS
-from supermem.errors import StorageError
+from supermem.errors import ConflictError, StorageError
 from supermem.logging import get_logger
 from supermem.privacy import PrivacyFilter
 
@@ -65,7 +66,10 @@ CREATE TABLE IF NOT EXISTS observations (
     trust_level     TEXT    NOT NULL DEFAULT 'unknown',
     sensitivity     TEXT    NOT NULL DEFAULT 'normal',
     status          TEXT    NOT NULL DEFAULT 'active',
-    expires_at      REAL
+    expires_at      REAL,
+    slot_key        TEXT,
+    replaces_obs_id INTEGER REFERENCES observations(id) ON DELETE SET NULL,
+    superseded_by   INTEGER REFERENCES observations(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS summaries (
@@ -120,6 +124,7 @@ class DatabaseManager:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: aiosqlite.Connection | None = None
         self._last_purge: float = 0.0
+        self._write_lock = asyncio.Lock()
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -143,12 +148,19 @@ class DatabaseManager:
                 "trust_level": "ALTER TABLE observations ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'unknown'",
                 "sensitivity": "ALTER TABLE observations ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal'",
                 "status": "ALTER TABLE observations ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+                "slot_key": "ALTER TABLE observations ADD COLUMN slot_key TEXT",
+                "replaces_obs_id": "ALTER TABLE observations ADD COLUMN replaces_obs_id INTEGER REFERENCES observations(id) ON DELETE SET NULL",
+                "superseded_by": "ALTER TABLE observations ADD COLUMN superseded_by INTEGER REFERENCES observations(id) ON DELETE SET NULL",
             }
             async with conn.execute("PRAGMA table_info(observations)") as cur:
                 existing_columns = {row[1] for row in await cur.fetchall()}
             for column, ddl in migration_ddls.items():
                 if column not in existing_columns:
                     await conn.execute(ddl)
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_observations_slot_key "
+                "ON observations(slot_key)"
+            )
             await conn.commit()
             # Purge expired observations on startup (lazy cleanup)
             await self._purge_expired()
@@ -495,6 +507,7 @@ class DatabaseManager:
         trust_level: str = "unknown",
         sensitivity: str = "normal",
         status: str = "active",
+        slot_key: str | None = None,
     ) -> int:
         content = PrivacyFilter.strip(content)
         if not content:
@@ -504,6 +517,7 @@ class DatabaseManager:
         conn = await self._ensure_init()
         content_hash = hashlib.sha256(content.encode()).hexdigest()
         confidence = max(0.0, min(confidence, 1.0))
+        await self._write_lock.acquire()
         try:
             # BEGIN IMMEDIATE takes the write lock up front so the dedup check
             # and the insert are atomic — two concurrent writers can no longer
@@ -514,7 +528,8 @@ class DatabaseManager:
                    WHERE content_hash = ? AND session_id IS ? AND type = ?
                      AND source_id IS ? AND source_span IS ? AND observed_at IS ?
                      AND valid_from IS ? AND valid_until IS ? AND confidence = ?
-                     AND trust_level = ? AND sensitivity = ? AND status = ?""",
+                     AND trust_level = ? AND sensitivity = ? AND status = ?
+                     AND slot_key IS ?""",
                 (
                     content_hash,
                     session_id,
@@ -528,6 +543,7 @@ class DatabaseManager:
                     trust_level,
                     sensitivity,
                     status,
+                    slot_key,
                 ),
             ) as cur:
                 existing = await cur.fetchone()
@@ -543,8 +559,8 @@ class DatabaseManager:
                 """INSERT INTO observations
                    (session_id, content, content_hash, tier_used, latency_ms, tool_name,
                     type, source_id, source_span, observed_at, valid_from, valid_until,
-                    confidence, trust_level, sensitivity, status, expires_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    confidence, trust_level, sensitivity, status, expires_at, slot_key)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     content,
@@ -563,6 +579,7 @@ class DatabaseManager:
                     sensitivity,
                     status,
                     expires_at,
+                    slot_key,
                 ),
             ) as cur:
                 obs_id = cur.lastrowid
@@ -576,6 +593,259 @@ class DatabaseManager:
         except Exception as exc:
             await conn.rollback()
             raise StorageError(f"write_observation failed: {exc}") from exc
+        finally:
+            self._write_lock.release()
+
+    async def write_belief_update(
+        self,
+        content: str,
+        *,
+        session_id: int | None = None,
+        tier_used: int = 0,
+        latency_ms: float = 0.0,
+        tool_name: str = "unknown",
+        obs_type: str = "observation",
+        source_id: str | None = None,
+        source_span: str | None = None,
+        observed_at: float | None = None,
+        valid_from: float | None = None,
+        valid_until: float | None = None,
+        confidence: float = 1.0,
+        trust_level: str = "unknown",
+        sensitivity: str = "normal",
+        slot_key: str | None = None,
+        replaces_obs_id: int | None = None,
+        expected_obs_id: int | None = None,
+    ) -> tuple[int, list[int]]:
+        """Atomically write a revised belief and supersede its prior revision.
+
+        The CAS check, insertion, lifecycle supersession, FTS removal, and audit
+        records share one IMMEDIATE transaction. A stale expectation rolls the
+        whole transaction back without mutating the store.
+        """
+        content = PrivacyFilter.strip(content)
+        if not content:
+            raise StorageError(
+                "Refusing to persist empty or entirely private observation"
+            )
+        if expected_obs_id is not None and slot_key is None and replaces_obs_id is None:
+            raise ValueError("expected_obs_id requires slot_key or replaces_obs_id")
+        conn = await self._ensure_init()
+        content_hash = hashlib.sha256(content.encode()).hexdigest()
+        confidence = max(0.0, min(confidence, 1.0))
+        await self._write_lock.acquire()
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            active_for_slot: list[int] = []
+            if slot_key is not None:
+                async with conn.execute(
+                    """SELECT id FROM observations
+                       WHERE slot_key = ? AND status = 'active'
+                       ORDER BY id""",
+                    (slot_key,),
+                ) as cur:
+                    active_for_slot = [int(row[0]) for row in await cur.fetchall()]
+
+            if expected_obs_id is not None:
+                if slot_key is not None:
+                    current_id = active_for_slot[-1] if active_for_slot else None
+                    if current_id != expected_obs_id:
+                        await conn.rollback()
+                        raise ConflictError(
+                            "Stale belief revision: "
+                            f"expected {expected_obs_id}, current {current_id}"
+                        )
+                elif replaces_obs_id is not None:
+                    async with conn.execute(
+                        "SELECT status FROM observations WHERE id = ?",
+                        (replaces_obs_id,),
+                    ) as cur:
+                        target = await cur.fetchone()
+                    if (
+                        target is None
+                        or target[0] != "active"
+                        or replaces_obs_id != expected_obs_id
+                    ):
+                        await conn.rollback()
+                        raise ConflictError(
+                            "Stale belief revision: replacement target is no longer active"
+                        )
+
+            expires_at: float | None = None
+            if obs_type == "observation" and SUPERMEM_OBS_TTL_DAYS > 0:
+                expires_at = time.time() + SUPERMEM_OBS_TTL_DAYS * 86400
+            async with conn.execute(
+                """INSERT INTO observations
+                   (session_id, content, content_hash, tier_used, latency_ms,
+                    tool_name, type, source_id, source_span, observed_at,
+                    valid_from, valid_until, confidence, trust_level, sensitivity,
+                    status, expires_at, slot_key, replaces_obs_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    content,
+                    content_hash,
+                    tier_used,
+                    latency_ms,
+                    tool_name,
+                    obs_type,
+                    source_id,
+                    source_span,
+                    observed_at,
+                    valid_from,
+                    valid_until,
+                    confidence,
+                    trust_level,
+                    sensitivity,
+                    "active",
+                    expires_at,
+                    slot_key,
+                    replaces_obs_id,
+                ),
+            ) as cur:
+                new_id = int(cur.lastrowid)
+            await conn.execute(
+                "INSERT INTO content_fts (obs_id, content) VALUES (?, ?)",
+                (new_id, content),
+            )
+
+            prior_ids = [oid for oid in active_for_slot if oid != new_id]
+            if replaces_obs_id is not None and replaces_obs_id != new_id:
+                async with conn.execute(
+                    "SELECT status FROM observations WHERE id = ?",
+                    (replaces_obs_id,),
+                ) as cur:
+                    target = await cur.fetchone()
+                if (
+                    target is not None
+                    and target[0] == "active"
+                    and replaces_obs_id not in prior_ids
+                ):
+                    prior_ids.append(replaces_obs_id)
+
+            revision_ts = (
+                valid_from
+                if valid_from is not None
+                else (observed_at if observed_at is not None else time.time())
+            )
+            for prior_id in prior_ids:
+                reason = f"superseded_by:{new_id}"
+                if slot_key is not None:
+                    reason += f":slot:{slot_key}"
+                await conn.execute(
+                    """UPDATE observations
+                       SET status = 'superseded',
+                           valid_until = COALESCE(valid_until, ?),
+                           superseded_by = ?
+                       WHERE id = ?""",
+                    (revision_ts, new_id, prior_id),
+                )
+                await conn.execute(
+                    "DELETE FROM content_fts WHERE obs_id = ?", (prior_id,)
+                )
+                await conn.execute(
+                    "INSERT INTO retraction_audit (obs_id, reason) VALUES (?, ?)",
+                    (prior_id, reason),
+                )
+            await conn.commit()
+            log.info(
+                "belief_update_written",
+                obs_id=new_id,
+                superseded=len(prior_ids),
+                slot_key=slot_key,
+            )
+            return new_id, prior_ids
+        except ConflictError:
+            raise
+        except Exception as exc:
+            await conn.rollback()
+            raise StorageError(f"write_belief_update failed: {exc}") from exc
+        finally:
+            self._write_lock.release()
+
+    async def get_revision_history(self, obs_id: int) -> list[dict[str, Any]]:
+        """Return the full chronological revision chain containing ``obs_id``."""
+        conn = await self._ensure_init()
+
+        async def fetch(row_id: int) -> dict[str, Any] | None:
+            async with conn.execute(
+                """SELECT id, content, status, slot_key, replaces_obs_id,
+                          superseded_by, created_at, observed_at, valid_from,
+                          valid_until
+                   FROM observations WHERE id = ?""",
+                (row_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            return dict(row) if row is not None else None
+
+        current = await fetch(obs_id)
+        if current is None:
+            return []
+
+        oldest = current
+        seen = {obs_id}
+        while True:
+            async with conn.execute(
+                """SELECT id FROM observations
+                   WHERE superseded_by = ? ORDER BY id DESC LIMIT 1""",
+                (int(oldest["id"]),),
+            ) as cur:
+                parent = await cur.fetchone()
+            if parent is None or int(parent[0]) in seen:
+                break
+            parent_row = await fetch(int(parent[0]))
+            if parent_row is None:
+                break
+            seen.add(int(parent_row["id"]))
+            oldest = parent_row
+
+        history: list[dict[str, Any]] = []
+        current_id = int(oldest["id"])
+        seen.clear()
+        while current_id not in seen:
+            seen.add(current_id)
+            row = await fetch(current_id)
+            if row is None:
+                break
+            history.append(row)
+            next_id = row.get("superseded_by")
+            if next_id is None:
+                break
+            current_id = int(next_id)
+        return history
+
+    async def obs_ids_in_time_window(
+        self,
+        start_ts: float,
+        end_ts: float,
+        limit: int = 50,
+        *,
+        as_of: float | None = None,
+        valid_at: float | None = None,
+        min_confidence: float | None = None,
+        max_sensitivity: str | None = None,
+    ) -> list[int]:
+        """Return lifecycle-visible observations whose observed time is in a window."""
+        conn = await self._ensure_init()
+        lifecycle_sql, params = self._lifecycle_filter_sql(
+            "observations",
+            as_of=as_of,
+            valid_at=valid_at,
+            min_confidence=min_confidence,
+            max_sensitivity=max_sensitivity,
+        )
+        sql = (
+            "SELECT observations.id FROM observations WHERE "
+            + lifecycle_sql
+            + """ AND COALESCE(observations.observed_at, observations.created_at) >= ?
+               AND COALESCE(observations.observed_at, observations.created_at) <= ?
+               ORDER BY COALESCE(observations.observed_at, observations.created_at) DESC,
+                        observations.id DESC
+               LIMIT ?"""
+        )
+        async with conn.execute(sql, (*params, start_ts, end_ts, limit)) as cur:
+            rows = await cur.fetchall()
+        return [int(row[0]) for row in rows]
 
     @staticmethod
     def _sanitize_match_query(query: str) -> tuple[str, list[str]]:
