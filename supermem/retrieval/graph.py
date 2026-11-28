@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 from supermem.core.retriever import BaseRetriever, RetrievalResult
@@ -49,13 +50,18 @@ class GraphRetriever(BaseRetriever):
         exclude_ids: set[int] | None = None,
         hops: int = 2,
         limit: int = 20,
+        edge_types: Iterable[str] | str | None = None,
+        *,
+        edge_type: str | None = None,
     ) -> RetrievalResult:
-        """
-        Expand from seed obs_ids via the entity graph.
+        """Expand seeds through row-level and entity-level typed adjacency.
 
-        1. Look up entity names that appear in the seed observations.
-        2. BFS-expand those entities through entity_edges adjacency.
-        3. Resolve expanded entity names back to observation IDs.
+        ``obs_edges`` supplies direct observation relationships learned at write
+        time (``related``/``supersedes``). The original entity path still maps
+        seed observations to vault entity mentions, traverses ``entity_edges``,
+        and resolves entity names back to observations. Row-level hits are
+        ordered first because they are explicit relationships rather than
+        mention-mediated evidence; both paths are merged without duplicates.
         """
         t0 = self._now_ms()
         if not self.available or not seed_obs_ids:
@@ -64,28 +70,45 @@ class GraphRetriever(BaseRetriever):
             )
 
         try:
-            entity_names = await self._db.entities_for_obs_ids(seed_obs_ids)
-            if not entity_names:
-                return RetrievalResult(
-                    source_tier=self.tier, latency_ms=self._now_ms() - t0
-                )
-
-            related = await self._graph.expand(entity_names, hops=hops)
-            if not related:
-                return RetrievalResult(
-                    source_tier=self.tier, latency_ms=self._now_ms() - t0
-                )
-
-            new_ids = await self._db.obs_ids_for_entities(related)
             exclude = exclude_ids or set()
-            new_ids = [i for i in new_ids if i not in exclude][:limit]
+            requested_types = edge_types if edge_types is not None else edge_type
+            obs_edge_ids = await self._db.expand_obs_ids(
+                seed_obs_ids,
+                hops=hops,
+                edge_types=requested_types,
+            )
+
+            entity_names = await self._db.entities_for_obs_ids(seed_obs_ids)
+            related_entities: list[str] = []
+            entity_obs_ids: list[int] = []
+            if entity_names:
+                related_entities = await self._graph.expand(
+                    entity_names,
+                    hops=hops,
+                    edge_types=requested_types,
+                )
+                if related_entities:
+                    entity_obs_ids = await self._db.obs_ids_for_entities(
+                        related_entities
+                    )
+
+            new_ids: list[int] = []
+            seen: set[int] = set()
+            for obs_id in [*obs_edge_ids, *entity_obs_ids]:
+                if obs_id in exclude or obs_id in seen:
+                    continue
+                seen.add(obs_id)
+                new_ids.append(obs_id)
+                if len(new_ids) >= limit:
+                    break
 
             latency = self._now_ms() - t0
             log.debug(
                 "graph_expand",
                 seeds=len(seed_obs_ids),
                 entities=len(entity_names),
-                related=len(related),
+                related=len(related_entities),
+                obs_edges=len(obs_edge_ids),
                 new_obs=len(new_ids),
                 latency_ms=round(latency, 2),
             )
@@ -93,7 +116,11 @@ class GraphRetriever(BaseRetriever):
                 obs_ids=new_ids,
                 source_tier=self.tier,
                 latency_ms=latency,
-                metadata={"entity_seeds": entity_names, "related_entities": related},
+                metadata={
+                    "entity_seeds": entity_names,
+                    "related_entities": related_entities,
+                    "obs_edge_ids": obs_edge_ids,
+                },
             )
         except Exception as exc:
             log.warning("graph_retriever_failed", error=str(exc))

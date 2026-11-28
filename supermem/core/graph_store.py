@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Protocol, runtime_checkable
 
 
@@ -23,28 +24,50 @@ class GraphStore(Protocol):
         """Whether the backend can currently serve graph operations."""
         ...
 
-    async def add_edge(self, src: str, dst: str, anchor: str | None = None) -> None:
-        """Create or update a directed edge from ``src`` to ``dst``."""
+    async def add_edge(
+        self,
+        src: str,
+        dst: str,
+        anchor: str | None = None,
+        edge_type: str = "wikilink",
+    ) -> None:
+        """Create or update a directed typed edge from ``src`` to ``dst``."""
         ...
 
-    async def remove_edges_from(self, src: str) -> None:
-        """Remove all outgoing edges from an entity."""
+    async def remove_edges_from(self, src: str, edge_type: str | None = None) -> None:
+        """Remove outgoing edges from an entity, optionally restricted by type."""
         ...
 
-    async def remove_entity(self, name: str) -> None:
-        """Remove all incoming and outgoing edges for an entity."""
+    async def remove_entity(self, name: str, edge_type: str | None = None) -> None:
+        """Remove incoming/outgoing edges for an entity, optionally by type."""
         ...
 
     async def incremental_update(
-        self, entity_name: str, new_targets: list[str]
+        self,
+        entity_name: str,
+        new_targets: list[str],
+        edge_type: str = "wikilink",
     ) -> None:
-        """Replace an entity's outgoing edges with edges to ``new_targets``."""
+        """Replace one type of outgoing entity edges with ``new_targets``."""
         ...
 
-    async def expand(self, entity_names: list[str], hops: int = 2) -> list[str]:
+    async def expand(
+        self,
+        entity_names: list[str],
+        hops: int = 2,
+        edge_types: Iterable[str] | str | None = None,
+        *,
+        edge_type: str | None = None,
+    ) -> list[str]:
         """Return distinct entities reachable within ``hops`` hops, excluding seeds."""
         ...
 
-    async def get_neighbors(self, entity_name: str) -> list[str]:
+    async def get_neighbors(
+        self,
+        entity_name: str,
+        edge_types: Iterable[str] | str | None = None,
+        *,
+        edge_type: str | None = None,
+    ) -> list[str]:
         """Return direct one-hop neighbors of an entity."""
         ...

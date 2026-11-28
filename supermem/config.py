@@ -203,7 +203,54 @@ SUPERMEM_VECTORS_PATH: Path = Path(
 
 # ── Feature flags ─────────────────────────────────────────────────────────────
 
+
+def _bool_env(name: str, default: bool) -> bool:
+    """Parse a boolean environment flag with explicit true/false spellings."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
 SUPERMEM_VECTOR: bool = os.getenv("SUPERMEM_VECTOR", "false").lower() == "true"
+
+# Write-time memory transformations. Deterministic features default ON; the
+# provider-dependent fact-extraction seam defaults OFF. Runtime code uses the
+# live helpers below so tests and embedding applications can change the
+# environment after module import.
+SUPERMEM_RESOLVE_RELATIVE_DATES: bool = _bool_env(
+    "SUPERMEM_RESOLVE_RELATIVE_DATES", True
+)
+SUPERMEM_AUTO_RELATED_EDGES: bool = _bool_env("SUPERMEM_AUTO_RELATED_EDGES", True)
+SUPERMEM_EXACT_DEDUP: bool = _bool_env("SUPERMEM_EXACT_DEDUP", True)
+SUPERMEM_SEMANTIC_DEDUP: bool = _bool_env("SUPERMEM_SEMANTIC_DEDUP", False)
+SUPERMEM_FACT_EXTRACTION: bool = _bool_env("SUPERMEM_FACT_EXTRACTION", False)
+
+
+def resolve_relative_dates_enabled_from_env() -> bool:
+    return _bool_env("SUPERMEM_RESOLVE_RELATIVE_DATES", True)
+
+
+def auto_related_edges_enabled_from_env() -> bool:
+    return _bool_env("SUPERMEM_AUTO_RELATED_EDGES", True)
+
+
+def exact_dedup_enabled_from_env() -> bool:
+    return _bool_env("SUPERMEM_EXACT_DEDUP", True)
+
+
+def semantic_dedup_enabled_from_env() -> bool:
+    return _bool_env("SUPERMEM_SEMANTIC_DEDUP", False)
+
+
+def fact_extraction_enabled_from_env() -> bool:
+    return _bool_env("SUPERMEM_FACT_EXTRACTION", False)
+
 
 # ── Agent / sandbox ───────────────────────────────────────────────────────────
 

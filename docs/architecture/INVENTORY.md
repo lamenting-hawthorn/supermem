@@ -32,11 +32,11 @@ Important constraints:
 | Legacy transport compatibility | `mcp_server/http_server.py`, `mcp_http_server.py`, `mcp_sse_server.py` | disabled fail-closed compatibility surfaces |
 | Worker transport | `worker/app.py` | FastAPI dashboard/API, startup composition, auth, backup, insights, retraction |
 | Retrieval | `supermem/retrieval/` | FTS, graph expansion, vector search, RRF hybrid fusion, optional rerank, disabled Tier 4 adapter |
-| Storage authority | `supermem/storage/database.py` | SQLite schema, lifecycle rules, FTS projection, sessions, observations, summaries, entity metadata |
-| Derived graph | `supermem/storage/graph.py` | SQLite entity adjacency and wikilink edges |
+| Storage authority | `supermem/storage/database.py` | SQLite schema, lifecycle rules, FTS projection, sessions, observations, slot revisions, exact-dedup digests, summaries, entity metadata, entity/observation edge tables |
+| Derived graph | `supermem/storage/graph.py` | Typed SQLite entity adjacency/wikilink expansion; observation-ID edges are queried through `DatabaseManager` and graph retrieval |
 | Derived vectors | `supermem/storage/vector*.py` | embedding identity/providers, sqlite-vec default backend, legacy Chroma backend, backend selection |
 | Vault indexing | `supermem/indexer/vault.py` | markdown scan, private stripping, wikilink extraction, SQLite/graph/vector projection updates, watcher |
-| Capture | `supermem/capture/` | observation writes, compression, sessions, timelines, deterministic local insights |
+| Capture | `supermem/capture/` | observation writes, write-time relative-date grounding, optional provider fact extraction, compression, sessions, timelines, deterministic local insights |
 | Models | `supermem/core/model_client.py`, `supermem/model/base.py` | model-client contract and provider implementations |
 | Privacy | `supermem/privacy/filter.py` | `<private>` stripping and private-content detection |
 | Legacy agent | `agent/` | disabled raw-vault compatibility shell and restricted local executor |
@@ -48,7 +48,8 @@ Important constraints:
 
 | State | Authoritative owner | Derived / duplicate state |
 | --- | --- | --- |
-| Observation content and lifecycle | `observations` table in SQLite | `content_fts` projection, vector chunks, graph entity links |
+| Observation content and lifecycle | `observations` table in SQLite | `content_fts` projection, vector chunks, graph entity links, canonical exact-dedup digest |
+| Observation relationships | `obs_edges` table in SQLite | graph expansion results; separate from name-keyed `entity_edges` because similarity/supersession joins observation IDs |
 | Observation retraction audit | `retraction_audit` table | none |
 | Session state and summaries | `sessions`, `summaries` tables | worker/MCP in-memory session id during process lifetime |
 | Vault source content | markdown files in configured vault | indexed `entity_content` observations, `entity_edges` adjacency, vector chunks |

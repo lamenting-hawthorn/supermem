@@ -147,6 +147,7 @@ class VaultIndexer:
             content=f"[entity:{entity_name}]\n{observation_content}",
             obs_type="entity_content",
             source_id=entity_name,
+            observed_at=mtime or None,
         )
         # Only the newest revision stays active (stale-revision bug, SF-4).
         await self._db.supersede_by_source(entity_name, exclude_id=obs_id)

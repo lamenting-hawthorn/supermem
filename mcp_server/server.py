@@ -565,6 +565,7 @@ async def supermem_remember(
             slot_key=slot_key,
             replaces_obs_id=replaces_obs_id,
             expected_obs_id=expected_obs_id,
+            session_id=_ctx.session_id if _ctx.session_id >= 0 else None,
             confidence=confidence,
             sensitivity=sensitivity,
         )

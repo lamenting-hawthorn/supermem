@@ -123,6 +123,16 @@ when only one exists; `low_confidence` is true only when lexical overlap is
 below 0.15 and the top fused score is below the calibrated content midpoint.
 The metadata never filters or reorders retrieval results.
 
+Write-time enrichment is deterministic by default: relative dates are grounded
+inline against the observation/session timestamp, whitespace/case-normalized
+exact duplicates reuse the active memory, and (when vectors are available) the
+single existing write-time scan can add up to three typed `related` links.
+Semantic near-dedup and atomic fact extraction are opt-in; fact extraction uses
+an application-supplied provider seam and ships no built-in LLM client.
+Observation relationships use `obs_edges` because `entity_edges` is keyed by
+entity names, while memory similarity and supersession relationships are
+between observation IDs.
+
 ---
 
 ## Memory Lifecycle and Retraction
@@ -197,6 +207,11 @@ summaries = await list_day_summaries(days=7)
 | `SUPERMEM_VECTOR_BACKEND` | `""` (auto) | `sqlite` (default when sqlite-vec installed) \| `chroma` (optional `vector` extra) \| `none` |
 | `SUPERMEM_VECTORS_PATH` | beside `SUPERMEM_DB_PATH` | sqlite-vec store path (`vectors.db`) |
 | `SUPERMEM_VECTOR_MAX_DISTANCE` | `0.55` | Generous cosine-distance recall floor for vector hits (`off` disables); calibrated only for the default bge-small model, not an abstention gate |
+| `SUPERMEM_RESOLVE_RELATIVE_DATES` | `true` | Deterministically annotate grounded dates inline at write time (for example `yesterday [2026-11-27]`) without removing the original words |
+| `SUPERMEM_AUTO_RELATED_EDGES` | `true` | Reuse the write-time vector scan to link up to three active neighbors at cosine distance `<= 0.55` with typed `related` observation edges |
+| `SUPERMEM_EXACT_DEDUP` | `true` | Reuse an active observation of the same type when canonical case/whitespace-normalized content is identical; superseded or expired copies do not block rewrites |
+| `SUPERMEM_SEMANTIC_DEDUP` | `false` | Conservative opt-in near-dedup: vector similarity `>= 0.85` revises/supersedes the matching active memory instead of storing a duplicate |
+| `SUPERMEM_FACT_EXTRACTION` | `false` | Enable an application-injected fact-extraction provider; no LLM extractor ships or runs by default |
 | `SUPERMEM_EMBEDDING_PROVIDER` | `""` (auto) | `fastembed` (default) \| `local-endpoint` (OpenAI-compatible) |
 | `SUPERMEM_EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | Embedding model for the fastembed provider |
 | `SUPERMEM_EMBEDDING_BASE_URL` | `http://localhost:1234/v1` | Base URL for the local-endpoint provider |
