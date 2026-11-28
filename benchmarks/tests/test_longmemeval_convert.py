@@ -102,8 +102,72 @@ def test_temporal_reasoning_gets_temporal_bound(
     assert cases["lm-3"].expected.case_type == "effective_interval"
     tb = cases["lm-3"].temporal_bound
     assert tb is not None and tb["as_of"] == pytest.approx(
-        parse_epoch("2023/05/18 (Thu) 09:30")
+        parse_epoch("2023/06/01 (Thu) 10:00")
     )
+    assert cases["lm-1"].temporal_bound == {
+        "as_of": parse_epoch("2023/05/20 (Sat) 14:00")
+    }
+    assert cases["lm-2"].temporal_bound is None
+
+
+def write_jsonl(path: Path, records: list[dict]) -> Path:
+    path.write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+    return path
+
+
+def test_per_session_haystack_dates_preserved(tmp_path: Path) -> None:
+    first_epoch = parse_epoch("2023/01/10 (Tue) 08:00")
+    second_epoch = parse_epoch("2023/05/18 (Thu) 09:30")
+    input_path = write_jsonl(
+        tmp_path / "longmemeval.jsonl",
+        [
+            {
+                "question_id": "lm-per-session",
+                "question_type": "multi-session",
+                "question": "What changed across sessions?",
+                "answer": "camera plans",
+                "question_date": "2023/05/20 (Sat) 14:00",
+                "haystack_dates": [
+                    "2023/01/10 (Tue) 08:00",
+                    "2023/05/18 (Thu) 09:30",
+                ],
+                "haystack_sessions": [
+                    [{"role": "user", "content": "January camera note"}],
+                    [{"role": "user", "content": "May camera note"}],
+                ],
+            }
+        ],
+    )
+    outdir = tmp_path / "out"
+    convert(input_path, outdir)
+
+    first = (outdir / "sources" / "session-0-s0.md").read_text(encoding="utf-8")
+    second = (outdir / "sources" / "session-0-s1.md").read_text(encoding="utf-8")
+    assert first.splitlines()[1] == f"observed_at: {first_epoch}"
+    assert second.splitlines()[1] == f"observed_at: {second_epoch}"
+    assert first_epoch != second_epoch
+
+
+def test_temporal_reasoning_falls_back_to_haystack_date(tmp_path: Path) -> None:
+    input_path = write_jsonl(
+        tmp_path / "longmemeval.jsonl",
+        [
+            {
+                "question_id": "lm-temporal-fallback",
+                "question_type": "temporal_reasoning",
+                "question": "When was the camera discussed?",
+                "answer": "May",
+                "haystack_date": "2023/05/18 (Thu) 09:30",
+                "haystack_sessions": [
+                    [{"role": "user", "content": "Let's discuss cameras."}]
+                ],
+            }
+        ],
+    )
+    outdir = tmp_path / "out"
+    convert(input_path, outdir)
+    case = load_cases(outdir)[0]
+    assert case.temporal_bound == {"as_of": parse_epoch("2023/05/18 (Thu) 09:30")}
 
 
 def test_must_include_substrings_verified_against_file(
