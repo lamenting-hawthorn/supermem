@@ -83,7 +83,7 @@ AI Client (Claude Desktop / ChatGPT)
 mcp_server/server.py — FastMCP, exposes lifecycle-aware retrieval tools
   │
   ▼
-supermem/ — HybridRetriever (FTS5 ∥ vector RRF fusion + graph expansion, tiers 1–3)
+supermem/ — HybridRetriever (FTS5 ∥ vector calibrated score-interpolation fusion + graph expansion, tiers 1–3)
   ├── supermem/storage/database.py  — SQLite via aiosqlite
   ├── supermem/storage/graph.py     — SQLite entity-graph delegate
   ├── supermem/storage/vector.py    — vector backends (sqlite-vec default, deprecated Chroma compatibility extra)
@@ -123,7 +123,7 @@ Optional service started via `supermem serve --worker`. Provides:
 | `GET /health` | Liveness + DB/graph/vector readiness |
 | `GET /sessions` | Recent sessions with summaries |
 | `GET /observations` | Active observations only, filterable by type/session |
-| `POST /search` | Hybrid search (RRF-fused FTS5 + vector, graph expansion; all requests cap at Tier 3) |
+| `POST /search` | Hybrid search (score-interpolated FTS5 + vector, graph expansion; all requests cap at Tier 3) |
 | `POST /index/rebuild` | Re-index entire vault |
 | `GET /backup` | Stream tar.gz backup |
 | `GET /stats` | Memory metrics |
