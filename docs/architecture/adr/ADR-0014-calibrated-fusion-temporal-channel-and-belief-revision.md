@@ -102,3 +102,13 @@ inspectable revision chain.
   concern and cannot weaken transactional lifecycle correctness.
 - The default remains RRF, preserving prior behavior unless `score_interp` is
   explicitly selected. Tier 4 remains disabled and unsupported.
+
+## Amendment (LongMemEval-S GPU ablation)
+
+Following the 105-case / 5,062-session LongMemEval-S GPU ablation — where
+calibrated `score_interp` (0.20 FTS / 0.80 vector / 0.08 time) strictly
+outperformed `rrf` at every distance cutoff (`0.35`, `0.50`, and `inf`) while
+preserving `competitive-local` (1.000) and `paraphrase-local` (0.750) —
+`score_interp` is promoted to the default `SUPERMEM_FUSION_MODE` (`rrf` remains
+supported as an explicit opt-in fallback), and `obs_ids_in_time_window` uses
+candidate-constrained windowing.

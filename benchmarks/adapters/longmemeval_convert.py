@@ -26,7 +26,7 @@ from pathlib import Path
 # Converter output-version note recorded in manifest.json so generated
 # datasets are self-describing (bump when the emitted case/manifest schema
 # or conversion semantics change).
-CONVERTER_VERSION = "0.2"
+CONVERTER_VERSION = "0.3"
 
 QUESTION_TYPES_WITH_DEFAULT = {
     "single-session-user",
@@ -169,6 +169,16 @@ def evidence_needles(
     return needles[:5]
 
 
+def session_epoch(rec: dict, index: int, fallback: float | None) -> float | None:
+    """Per-session haystack timestamp, falling back to the record-level date."""
+    dates = rec.get("haystack_dates")
+    if isinstance(dates, list) and index < len(dates):
+        epoch = parse_epoch(dates[index])
+        if epoch is not None:
+            return epoch
+    return fallback
+
+
 def haystack_epoch(rec: dict) -> float | None:
     """Latest haystack timestamp: `haystack_date` (scalar) or the max of
     `haystack_dates` (cleaned format's list)."""
@@ -257,9 +267,9 @@ def convert(
             if not isinstance(sessions, list):
                 sessions = []
 
-            observed_epoch = haystack_epoch(rec)
-            if observed_epoch is None:
-                observed_epoch = parse_epoch(rec.get("question_date"))
+            fallback_epoch = haystack_epoch(rec)
+            if fallback_epoch is None:
+                fallback_epoch = parse_epoch(rec.get("question_date"))
 
             # One source file per haystack session — fat per-record files get
             # truncated at the observation layer (4096 chars) which makes the
@@ -267,12 +277,14 @@ def convert(
             evidence_idx = evidence_indices(rec, len(sessions))
             session_files: list[tuple[int, str, str]] = []
             for j, session in enumerate(sessions):
-                text = render_one_session_md(session, observed_epoch)
+                text = render_one_session_md(
+                    session, session_epoch(rec, j, fallback_epoch)
+                )
                 fname = f"session-{idx}-s{j}.md"
                 (sources_dir / fname).write_text(text, encoding="utf-8")
                 session_files.append((j, fname, text))
             if not session_files:
-                text = render_one_session_md([], observed_epoch)
+                text = render_one_session_md([], fallback_epoch)
                 fname = f"session-{idx}-s0.md"
                 (sources_dir / fname).write_text(text, encoding="utf-8")
                 session_files.append((0, fname, text))
@@ -349,10 +361,13 @@ def convert(
             if note is not None:
                 expected["note"] = note
 
-            temporal_bound = None
-            if (question_type or "").replace("-", "_") == "temporal_reasoning":
+            as_of = parse_epoch(rec.get("question_date"))
+            if (
+                as_of is None
+                and (question_type or "").replace("-", "_") == "temporal_reasoning"
+            ):
                 as_of = haystack_epoch(rec)
-                temporal_bound = {"as_of": as_of} if as_of is not None else None
+            temporal_bound = {"as_of": as_of} if as_of is not None else None
 
             case = {
                 "query_id": rec["question_id"],

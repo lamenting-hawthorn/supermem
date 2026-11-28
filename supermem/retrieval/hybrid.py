@@ -83,10 +83,10 @@ def score_interpolate(
     fts_scored: list[tuple[int, float]],
     vec_scored: list[tuple[int, float]],
     *,
-    fts_weight: float = 0.5,
-    vec_weight: float = 0.5,
+    fts_weight: float = 0.20,
+    vec_weight: float = 0.80,
     time_scored: list[tuple[int, float]] | None = None,
-    time_weight: float = 0.25,
+    time_weight: float = 0.08,
 ) -> list[int]:
     """Fuse calibrated lexical/vector/time scores into one ranking.
 
@@ -336,6 +336,7 @@ class HybridRetriever:
             valid_at=valid_at,
             min_confidence=min_confidence,
             max_sensitivity=max_sensitivity,
+            candidate_ids=list(content_ids) if content_ids else None,
         )
         raw_window = temporal_result.metadata.get("time_window")
         if raw_window is None:

@@ -209,7 +209,7 @@ async def test_rrf_fuses_two_lists_with_hand_computed_order(
     retriever._fts = _FakeRanked(1, [a, b, c])
     retriever._vector = _FakeRanked(3, [c, d])
 
-    result = await retriever.search("rrf fusion", tier_limit=3)
+    result = await retriever.search("rrf fusion", tier_limit=3, fusion="rrf")
 
     # Hand-computed RRF (k=60): c = 1/62 + 1/61 ≈ 0.03252 wins;
     # a = 1/61 second; b and d tie at 1/62 → first-seen (b) before d.
@@ -230,7 +230,7 @@ async def test_consensus_doc_outranks_single_list_leader(
     retriever._fts = _FakeRanked(1, [y, x, z])
     retriever._vector = _FakeRanked(3, [w, x])
 
-    result = await retriever.search("consensus", tier_limit=3)
+    result = await retriever.search("consensus", tier_limit=3, fusion="rrf")
 
     # x is mid-list in BOTH lists: 1/61 + 1/62 beats y's solo rank-1 1/61.
     assert result.obs_ids[0] == x
@@ -383,7 +383,7 @@ async def test_search_modes_isolate_channels(
     assert vector_only.metadata["tiers"] == ["vector"]
 
     fused = await retriever.search("mode isolation", search_mode="fts_vector")
-    assert fused.obs_ids == [fts_hit, vector_hit]
+    assert fused.obs_ids == [vector_hit, fts_hit]
     assert fused.metadata["tiers"] == ["fts", "vector"]
     assert graph.calls == []
 
