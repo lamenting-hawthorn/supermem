@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from supermem.config import SUPERMEM_VAULT_PATH
+from supermem.config import SUPERMEM_MAX_OBS_CHARS, SUPERMEM_VAULT_PATH
 from supermem.errors import VaultIndexError
 from supermem.logging import get_logger
 from supermem.privacy import PrivacyFilter
@@ -51,7 +51,7 @@ class VaultIndexer:
 
     # ── Public API ────────────────────────────────────────────────────────────
 
-    async def walk(self) -> int:
+    async def walk(self, *, force: bool = False) -> int:
         """Full re-index of the vault. Returns count of files indexed.
 
         Vector ingestion is deferred and batched across the whole walk:
@@ -59,13 +59,19 @@ class VaultIndexer:
         chunk jobs are collected per file and flushed through
         ``upsert_many`` in one batched pass. Single-file ``index_file``
         (file-watcher path) keeps inline ingestion.
+
+        ``force=True`` bypasses mtime dirty-skipping for an explicit rebuild.
+        Normal walks also bypass it when the available vector cache is empty:
+        ``vectors.db`` is derived state, so deleting it must be repairable even
+        though authoritative entity metadata still says the files are clean.
         """
+        force = force or await self._vector_cache_empty()
         md_files = list(self._vault.rglob("*.md"))
         count = 0
         vec_jobs: list[tuple[str, str, int]] = []
         for path in md_files:
             try:
-                job = await self._index_file_core(path)
+                job = await self._index_file_core(path, force=force)
                 count += 1
                 if job is not None:
                     vec_jobs.append(job)
@@ -83,7 +89,21 @@ class VaultIndexer:
             entity_name, clean_content, obs_id = job
             await self._ingest_vectors(entity_name, clean_content, obs_id)
 
-    async def _index_file_core(self, path: Path) -> tuple[str, str, int] | None:
+    async def _vector_cache_empty(self) -> bool:
+        """Best-effort emptiness probe for the optional derived vector cache."""
+        if self._vector is None or not self._vector.available:
+            return False
+        try:
+            return not await self._vector.has_any_vectors()
+        except Exception as exc:
+            # An unreadable cache cannot vouch for completeness; fail toward
+            # rebuilding. Vector ingestion itself remains best-effort below.
+            log.warning("vault_vector_probe_failed", error=str(exc))
+            return True
+
+    async def _index_file_core(
+        self, path: Path, *, force: bool = False
+    ) -> tuple[str, str, int] | None:
         """Index a file into metadata/graph/FTS and return the pending vector
         job ``(entity_name, clean_content, obs_id)`` — or None when skipped."""
         # Skip if file hasn't changed since last index (compare mtime vs last_indexed)
@@ -93,7 +113,7 @@ class VaultIndexer:
             mtime = 0.0
         entity_name = self._path_to_entity_name(path)
         last_indexed = await self._db.get_entity_last_indexed(entity_name)
-        if last_indexed is not None and mtime <= last_indexed:
+        if not force and last_indexed is not None and mtime <= last_indexed:
             return None
 
         try:
@@ -112,8 +132,19 @@ class VaultIndexer:
 
         # Index file content as an observation for FTS search. source_id is the
         # entity's URI so supersede_by_source can mark stale revisions inactive.
+        # Vector chunks below intentionally use the full clean content; this cap
+        # bounds only the FTS/observation representation.
+        observation_content = clean_content
+        if len(clean_content) > SUPERMEM_MAX_OBS_CHARS:
+            log.warning(
+                "vault_observation_truncated",
+                entity=entity_name,
+                original_chars=len(clean_content),
+                max_obs_chars=SUPERMEM_MAX_OBS_CHARS,
+            )
+            observation_content = clean_content[:SUPERMEM_MAX_OBS_CHARS]
         obs_id = await self._db.write_observation(
-            content=f"[entity:{entity_name}]\n{clean_content[:4096]}",
+            content=f"[entity:{entity_name}]\n{observation_content}",
             obs_type="entity_content",
             source_id=entity_name,
         )

@@ -200,6 +200,7 @@ summaries = await list_day_summaries(days=7)
 | `SUPERMEM_WORKER_PORT` | `37777` | HTTP dashboard port |
 | `SUPERMEM_COMPRESS_EVERY` | `50` | Observations written before LLM compression |
 | `SUPERMEM_OBS_TTL_DAYS` | `90` | Retention window for regular observations (`0` disables TTL expiry) |
+| `SUPERMEM_MAX_OBS_CHARS` | `65536` | Maximum vault-file body characters stored in one FTS observation; larger files log a warning (vectors still chunk full clean text) |
 | `OPENROUTER_API_KEY` | _(required for openrouter)_ | OpenRouter API key |
 | `ANTHROPIC_API_KEY` | _(required for claude)_ | Anthropic API key |
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama server URL |
@@ -240,11 +241,29 @@ All connectors write markdown to your vault, then automatically index the files 
 supermem serve            # Start MCP server (stdio transport, for Claude Desktop)
 supermem serve --worker   # Start MCP server + HTTP dashboard on :37777
 supermem chat             # Interactive terminal REPL (no client required)
-supermem backup           # Create timestamped .tar.gz (vault + SQLite)
+supermem backup           # Create timestamped .tar.gz (vault + consistent SQLite snapshot)
 supermem backup --output /path/to/archive.tar.gz
 supermem restore <archive.tar.gz>
 supermem connect <type> <source> [--token TOKEN] [--max-items N]
 ```
+
+### Backup and storage ownership
+
+`supermem.db` is the authoritative store for observations, lifecycle state,
+sessions, summaries, retraction audit records, and entity-indexing metadata.
+Some projections live in that same file (`content_fts` and the SQLite
+`entity_edges` adjacency projection), but `vectors.db` is different: it is only
+a rebuildable sqlite-vec embedding cache and is not required in backups.
+
+Because SQLite runs in WAL mode, copying a live `supermem.db` file by itself can
+omit committed data still in `supermem.db-wal`. Both `supermem backup` and the
+Worker `/backup` endpoint therefore use SQLite's online backup API to place a
+transactionally consistent snapshot in the archive. Restore removes stale
+`-wal`, `-shm`, and `-journal` sidecars before installing the snapshot.
+
+To rebuild `vectors.db`, delete it and reindex: vault walks detect the empty
+derived cache and regenerate vectors even when file mtimes are unchanged, while
+`POST /index/rebuild` forces a full rebuild.
 
 ---
 
@@ -259,8 +278,8 @@ Start with `supermem serve --worker` or `docker compose --profile worker up`.
 | `/sessions` | GET | Paginated session list with summaries |
 | `/observations` | GET | Active observations only; filter by session/type |
 | `/search` | POST | `{"query": "...", "tier_limit": 3}` (HTTP cap) |
-| `/index/rebuild` | POST | Reindex entire vault |
-| `/backup` | GET | Streams vault + DB as `.tar.gz` |
+| `/index/rebuild` | POST | Forces a full vault reindex, including regeneration of derived vectors |
+| `/backup` | GET | Streams vault + consistent SQLite snapshot as `.tar.gz` |
 | `/stats` | GET | `{obs_count, entity_count, session_count, db_size_mb}` |
 | `/open-tasks` | GET | Local heuristic open-loop/task extraction |
 | `/followups` | GET | Follow-up suggestions derived from recent open tasks |

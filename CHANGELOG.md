@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Replaced the archived KuzuDB graph backend with an `entity_edges` adjacency table in the authoritative SQLite database, recursive-CTE traversal, and a narrow backend-neutral `GraphStore` seam. Entity edges remain derived state re-extracted from `[[wikilinks]]` when the vault is reindexed, so no Kuzu data migration is required. The first schema upgrade marks existing entity rows dirty so the next vault walk repopulates edges even when file mtimes are unchanged.
 - Backup and restore now need only the vault plus the main SQLite database for lifecycle and graph state; there is no separate graph database directory.
+- Vault FTS observations now use the configurable `SUPERMEM_MAX_OBS_CHARS` cap (default 65536) instead of a silent hardcoded 4096-character cutoff. Oversized files log entity name and original length; vector chunking continues to use the full privacy-filtered content.
+- Worker `/index/rebuild` now forces a full vault reindex rather than depending on file-mtime dirty checks.
+
+### Fixed
+- Serialized every logical SQLite write through `DatabaseManager`'s write lock, including multi-statement transactions and initialization-time purge, so concurrent MCP/watchdog writers cannot interleave statements or commit/rollback another writer's transaction on the shared connection.
+- CLI and Worker backups now use SQLite's online backup API instead of copying a live database file, preserving committed WAL-resident pages in a transactionally consistent snapshot; restore removes stale SQLite sidecar files before installing the snapshot.
+- Deleting the derived `vectors.db` cache no longer leaves clean entity metadata preventing vector regeneration. Vault walks detect an empty vector cache and bypass dirty-skipping so vector search is rebuildable; documentation now distinguishes authoritative `supermem.db` state from the rebuildable vector cache.
 
 ### Removed
 - Removed the `kuzu` dependency, `SUPERMEM_KUZU_PATH`, and separate graph-path configuration.

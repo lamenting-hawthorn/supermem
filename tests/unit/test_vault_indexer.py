@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 
+import supermem.indexer.vault as vault_module
 from supermem.indexer.vault import VaultIndexer
 from supermem.storage.database import DatabaseManager
 from supermem.storage.graph import SqliteGraphStore
@@ -200,6 +201,35 @@ async def test_failed_edge_write_does_not_mark_file_clean(
 
 
 @pytest.mark.asyncio
+async def test_walk_force_bypasses_mtime_dirty_skip(
+    indexer: VaultIndexer,
+    db: DatabaseManager,
+    vault: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    note = vault / "Forced.md"
+    note.write_text("# Forced rebuild")
+    old_mtime = time.time() - 10
+    os.utime(note, (old_mtime, old_mtime))
+    await indexer.index_file(note)
+
+    write_calls = 0
+    original_write = db.write_observation
+
+    async def counting_write(*args, **kwargs):
+        nonlocal write_calls
+        write_calls += 1
+        return await original_write(*args, **kwargs)
+
+    monkeypatch.setattr(db, "write_observation", counting_write)
+    assert await indexer.walk() == 1
+    assert write_calls == 0
+
+    assert await indexer.walk(force=True) == 1
+    assert write_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_walk_reconciles_deleted_file(
     indexer: VaultIndexer, db: DatabaseManager, vault: Path
 ) -> None:
@@ -252,6 +282,68 @@ async def test_on_deleted_cascades_incoming_and_outgoing_edges(
     assert await graph.get_neighbors("Source") == []
     assert await graph.get_neighbors("Target") == []
     assert await graph.get_neighbors("Outbound") == []
+
+
+# ── Long-content observation indexing ────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_long_vault_content_beyond_old_cap_is_searchable_and_complete(
+    indexer: VaultIndexer, db: DatabaseManager, vault: Path
+) -> None:
+    token = "zzqeightkilotoken"
+    body = ("a" * 8000) + f" {token} " + ("b" * 1000)
+    note = vault / "Long.md"
+    note.write_text(body)
+
+    await indexer.index_file(note)
+
+    ids = await db.fts_search(token)
+    assert len(ids) == 1
+    rows = await db.get_observations(ids)
+    assert token in rows[0]["content"]
+    assert body in rows[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_vault_observation_over_cap_warns_and_truncates_exactly(
+    indexer: VaultIndexer,
+    db: DatabaseManager,
+    vault: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cap = 128
+    monkeypatch.setattr(vault_module, "SUPERMEM_MAX_OBS_CHARS", cap)
+    warnings: list[tuple[str, dict]] = []
+
+    class CaptureLog:
+        def warning(self, event: str, **fields) -> None:
+            warnings.append((event, fields))
+
+        def info(self, *_args, **_fields) -> None:
+            pass
+
+        def debug(self, *_args, **_fields) -> None:
+            pass
+
+    monkeypatch.setattr(vault_module, "log", CaptureLog())
+    body = "zzqinsidecap " + ("x" * 220) + " zzqoutsidecap"
+    note = vault / "Capped.md"
+    note.write_text(body)
+
+    await indexer.index_file(note)
+
+    assert (
+        "vault_observation_truncated",
+        {"entity": "Capped", "original_chars": len(body), "max_obs_chars": cap},
+    ) in warnings
+    ids = await db.fts_search("zzqinsidecap")
+    assert len(ids) == 1
+    row = (await db.get_observations(ids))[0]
+    indexed_body = row["content"].removeprefix("[entity:Capped]\n")
+    assert len(indexed_body) == cap
+    assert indexed_body == body[:cap]
+    assert await db.fts_search("zzqoutsidecap") == []
 
 
 # ── Vector ingestion ─────────────────────────────────────────────────────────
@@ -450,6 +542,9 @@ class _RecordingVectorStore:
 
     async def search(self, query: str, limit: int = 10) -> list[tuple[int, float]]:
         return []
+
+    async def has_any_vectors(self) -> bool:
+        return bool(self.batch_calls or self.single_calls)
 
     async def delete_by_source(self, source_uri: str) -> None:
         pass

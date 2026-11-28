@@ -58,6 +58,27 @@ Important constraints:
 | Configuration | intended owner `supermem/config.py` | direct `os.getenv` use in hooks, rerank, MCP transport, logging, agent settings, benchmark adapters |
 | BM-0 benchmark truth ledger | `bm0_*` tables in `supermem/local_cited_memory.py` | disposable BM-0 FTS projection |
 
+### Authoritative database versus rebuildable vector cache
+
+`supermem.db` is the authoritative SQLite database for observations, lifecycle
+state, sessions, summaries, retraction audit records, and entity-indexing
+metadata. It also physically contains projections such as `content_fts` and
+`entity_edges`; those tables are logically derived from observations/vault
+wikilinks even though they live in the authoritative file. Because the database
+runs in WAL mode, file-level copies of only `supermem.db` can omit committed
+pages still present in `supermem.db-wal`. CLI and Worker backups therefore use
+SQLite's online backup API to archive a transactionally consistent snapshot,
+and restore removes stale `-wal`/`-shm`/`-journal` sidecars before installing
+that single-file snapshot.
+
+`vectors.db` is not authoritative. It is a sqlite-vec-derived cache of embeddings
+for indexed content and may be deleted or omitted from archives. An empty or
+missing vector cache is detected by vault walks and bypasses mtime dirty-skipping
+so the cache is regenerated from the vault/authoritative database; the Worker
+`/index/rebuild` endpoint also forces a full reindex. Do not merge vectors into
+`supermem.db`: keeping the large rebuildable embedding cache separate preserves
+the lifecycle database as the small authoritative store.
+
 ## Dependency direction observed
 
 Intended direction:
@@ -85,7 +106,7 @@ Observed deviations:
 | FTS query/lifecycle access | `DatabaseManager.fts_search` and raw SQL in `supermem/hooks/inject.py` | hook bypasses lifecycle filtering and uses different query semantics. |
 | Observation writes | `DatabaseManager.write_observation` and raw SQL in `supermem/hooks/learn.py` | hook duplicates schema/FTS write logic and can drift. |
 | SQLite/FTS retrieval truth | production `DatabaseManager` and BM-0 `LocalCitedMemory` | intentionally separate benchmark truth slice, but packaged as a production-sounding top-level module. |
-| Vector manager surface | `ChromaManager`, `SqliteVecManager`, `UnavailableVectorManager` | same concept but no explicit protocol; callers still use `chroma` names/types. |
+| Vector manager surface | `ChromaManager`, `SqliteVecManager`, `UnavailableVectorManager` | explicit `VectorStore` protocol, but some caller/test naming still reflects the legacy Chroma backend. |
 | LLM clients | `supermem/model/base.py` and legacy `agent/model.py` | legacy client remains because disabled Agent shell/tests reference it; not a supported memory path. |
 | Version truth | `pyproject.toml` `0.4.0`, `supermem/__init__.py` `0.3.1`, worker FastAPI version `2.0.0` | three conflicting version sources. |
 

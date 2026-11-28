@@ -256,6 +256,16 @@ class ChromaManager:
             log.warning("chroma_search_failed", error=str(exc))
             return []
 
+    async def has_any_vectors(self) -> bool:
+        """Whether the collection currently contains any vector chunks."""
+        if not self.available:
+            return False
+        try:
+            return bool(self._collection.count())
+        except Exception as exc:
+            log.warning("chroma_vector_probe_failed", error=str(exc))
+            return False
+
     async def delete_by_source(self, source_uri: str) -> None:
         """Remove all vectors whose metadata ``source_uri`` matches."""
         if not self.available:

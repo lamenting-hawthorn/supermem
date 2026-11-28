@@ -2,9 +2,10 @@
 
 Stores embeddings in a ``vec0`` virtual table inside a dedicated
 ``vectors.db`` beside the main supermem.db (a separate file keeps the
-lifecycle DB lean; one backup of ~/.supermem still covers both). Chunk texts
-live in a plain ``chunks`` table and are joined back by rowid, so vectors and
-texts never duplicate storage in the vec table.
+authoritative lifecycle DB lean). This file is a rebuildable derived cache, not
+part of the authoritative backup contract. Chunk texts live in a plain
+``chunks`` table and are joined back by rowid, so vectors and texts never
+duplicate storage in the vec table.
 
 Concurrency / extension loading: sqlite-vec is loaded per connection via
 ``enable_load_extension`` + ``load_extension(sqlite_vec.loadable_path())``.
@@ -228,6 +229,13 @@ class SqliteVecManager:
 
     def _ensure_schema(self, conn: sqlite3.Connection, dim: int) -> None:
         """Create vec_chunks/chunks on first write; enforce stored dim."""
+        # vectors.db is a rebuildable cache and may be deleted while this
+        # manager remains initialized. Recreate even the metadata schema on
+        # the next write instead of depending on init-time state in that file.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS vec_meta("
+            "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
         exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_chunks'"
         ).fetchone()
@@ -504,6 +512,27 @@ class SqliteVecManager:
             if len(out) >= int(limit):
                 break
         return out
+
+    async def has_any_vectors(self) -> bool:
+        """Whether any chunks remain in the derived vector cache."""
+        if not self.available:
+            return False
+        try:
+            return await asyncio.to_thread(self._has_any_vectors_sync)
+        except Exception as exc:
+            # A deleted/corrupt cache is empty for indexing purposes. The next
+            # write recreates the schema; search already degrades to no hits.
+            log.warning("sqlite_vec_probe_failed", error=str(exc))
+            return False
+
+    def _has_any_vectors_sync(self) -> bool:
+        with self._lock, self._connection() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'"
+            ).fetchone()
+            if not exists:
+                return False
+            return conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is not None
 
     async def delete_by_source(self, source_uri: str) -> None:
         """Remove all vectors + chunk rows whose source_uri matches."""

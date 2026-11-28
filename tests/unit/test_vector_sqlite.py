@@ -90,6 +90,50 @@ def raw_rows(path: Path, sql: str, params: tuple = ()) -> list[tuple]:
         conn.close()
 
 
+# ── Rebuildability of the derived cache ──────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_deleted_vectors_db_is_rebuilt_despite_clean_entity_metadata(
+    enabled: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deleting vectors.db must force regeneration even when file mtimes are clean."""
+    from supermem.indexer.vault import VaultIndexer
+    from supermem.storage.database import DatabaseManager
+    from supermem.storage.graph import SqliteGraphStore
+
+    monkeypatch.setattr(vector_sqlite_mod, "SUPERMEM_VECTOR_MAX_DISTANCE", None)
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "Camera.md").write_text("# Camera\n\nA camera note for rebuild.")
+    database = DatabaseManager(tmp_path / "supermem.db")
+    await database.init()
+    graph = SqliteGraphStore(database)
+    graph.init()
+    vector_path = tmp_path / "vectors.db"
+    vector = make_manager(vector_path)
+    vector.init()
+    indexer = VaultIndexer(db=database, graph=graph, vector=vector, vault_path=vault)
+
+    try:
+        assert await indexer.walk() == 1
+        assert await vector.has_any_vectors()
+        first_hits = await vector.search("camera", limit=3)
+        assert first_hits
+
+        vector_path.unlink()
+        assert await vector.has_any_vectors() is False
+
+        # The file is unchanged and entity metadata still marks it clean; the
+        # empty derived cache must nevertheless bypass that dirty-skip.
+        assert await indexer.walk() == 1
+        assert await vector.has_any_vectors()
+        rebuilt_hits = await vector.search("camera", limit=3)
+        assert rebuilt_hits
+    finally:
+        await database.close()
+
+
 # ── Availability semantics ───────────────────────────────────────────────────
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import time
@@ -132,6 +133,12 @@ class DatabaseManager:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: aiosqlite.Connection | None = None
         self._last_purge: float = 0.0
+        self._init_lock = asyncio.Lock()
+        # aiosqlite keeps sqlite3's legacy isolation_level="": DML auto-begins
+        # a transaction unless one is already active, while explicit BEGIN users
+        # require no active transaction. Every logical write therefore holds this
+        # lock across all statements plus commit/rollback so either transaction
+        # style remains isolated on the shared connection.
         self._write_lock = asyncio.Lock()
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -140,56 +147,75 @@ class DatabaseManager:
         """Open connection and create schema if needed."""
         if self._conn is not None:
             return
-        try:
-            conn = await aiosqlite.connect(self._path)
-            self._conn = conn
-            conn.row_factory = aiosqlite.Row
-            async with conn.execute(
-                "SELECT 1 FROM sqlite_master "
-                "WHERE type = 'table' AND name = 'entity_edges'"
-            ) as cur:
-                entity_edges_existed = (await cur.fetchone()) is not None
-            await conn.executescript(_SCHEMA)
-            migration_ddls = {
-                "expires_at": "ALTER TABLE observations ADD COLUMN expires_at REAL",
-                "source_id": "ALTER TABLE observations ADD COLUMN source_id TEXT",
-                "source_span": "ALTER TABLE observations ADD COLUMN source_span TEXT",
-                "observed_at": "ALTER TABLE observations ADD COLUMN observed_at REAL",
-                "valid_from": "ALTER TABLE observations ADD COLUMN valid_from REAL",
-                "valid_until": "ALTER TABLE observations ADD COLUMN valid_until REAL",
-                "confidence": "ALTER TABLE observations ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0",
-                "trust_level": "ALTER TABLE observations ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'unknown'",
-                "sensitivity": "ALTER TABLE observations ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal'",
-                "status": "ALTER TABLE observations ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
-                "slot_key": "ALTER TABLE observations ADD COLUMN slot_key TEXT",
-                "replaces_obs_id": "ALTER TABLE observations ADD COLUMN replaces_obs_id INTEGER REFERENCES observations(id) ON DELETE SET NULL",
-                "superseded_by": "ALTER TABLE observations ADD COLUMN superseded_by INTEGER REFERENCES observations(id) ON DELETE SET NULL",
-            }
-            async with conn.execute("PRAGMA table_info(observations)") as cur:
-                existing_columns = {row[1] for row in await cur.fetchall()}
-            for column, ddl in migration_ddls.items():
-                if column not in existing_columns:
-                    await conn.execute(ddl)
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_observations_slot_key "
-                "ON observations(slot_key)"
-            )
-            if not entity_edges_existed:
-                async with conn.execute("SELECT COUNT(*) FROM entity_metadata") as cur:
-                    row = await cur.fetchone()
-                if row and row[0]:
-                    # entity_edges is derived state. On upgrade, force the next vault
-                    # walk to re-extract wikilinks instead of dirty-skipping files.
-                    await conn.execute("UPDATE entity_metadata SET last_indexed = -1.0")
-                    log.info("entity_edges_schema_added", reindex_required=True)
-            await conn.commit()
-            # Purge expired observations on startup (lazy cleanup)
-            await self._purge_expired()
-            log.info("db_init", path=str(self._path))
-        except StorageError:
-            raise
-        except Exception as exc:
-            raise StorageError(f"Failed to initialise database: {exc}") from exc
+        async with self._init_lock:
+            if self._conn is not None:
+                return
+            async with self._write_lock:
+                conn: aiosqlite.Connection | None = None
+                try:
+                    conn = await aiosqlite.connect(self._path)
+                    self._conn = conn
+                    conn.row_factory = aiosqlite.Row
+                    async with conn.execute(
+                        "SELECT 1 FROM sqlite_master "
+                        "WHERE type = 'table' AND name = 'entity_edges'"
+                    ) as cur:
+                        entity_edges_existed = (await cur.fetchone()) is not None
+                    await conn.executescript(_SCHEMA)
+                    migration_ddls = {
+                        "expires_at": "ALTER TABLE observations ADD COLUMN expires_at REAL",
+                        "source_id": "ALTER TABLE observations ADD COLUMN source_id TEXT",
+                        "source_span": "ALTER TABLE observations ADD COLUMN source_span TEXT",
+                        "observed_at": "ALTER TABLE observations ADD COLUMN observed_at REAL",
+                        "valid_from": "ALTER TABLE observations ADD COLUMN valid_from REAL",
+                        "valid_until": "ALTER TABLE observations ADD COLUMN valid_until REAL",
+                        "confidence": "ALTER TABLE observations ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0",
+                        "trust_level": "ALTER TABLE observations ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'unknown'",
+                        "sensitivity": "ALTER TABLE observations ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal'",
+                        "status": "ALTER TABLE observations ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+                        "slot_key": "ALTER TABLE observations ADD COLUMN slot_key TEXT",
+                        "replaces_obs_id": "ALTER TABLE observations ADD COLUMN replaces_obs_id INTEGER REFERENCES observations(id) ON DELETE SET NULL",
+                        "superseded_by": "ALTER TABLE observations ADD COLUMN superseded_by INTEGER REFERENCES observations(id) ON DELETE SET NULL",
+                    }
+                    async with conn.execute("PRAGMA table_info(observations)") as cur:
+                        existing_columns = {row[1] for row in await cur.fetchall()}
+                    for column, ddl in migration_ddls.items():
+                        if column not in existing_columns:
+                            await conn.execute(ddl)
+                    await conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_observations_slot_key "
+                        "ON observations(slot_key)"
+                    )
+                    if not entity_edges_existed:
+                        async with conn.execute(
+                            "SELECT COUNT(*) FROM entity_metadata"
+                        ) as cur:
+                            row = await cur.fetchone()
+                        if row and row[0]:
+                            # entity_edges is derived state. On upgrade, force the next vault
+                            # walk to re-extract wikilinks instead of dirty-skipping files.
+                            await conn.execute(
+                                "UPDATE entity_metadata SET last_indexed = -1.0"
+                            )
+                            log.info("entity_edges_schema_added", reindex_required=True)
+                    await conn.commit()
+                    # Purge expired observations on startup (lazy cleanup)
+                    await self._purge_expired_locked(time.time())
+                    log.info("db_init", path=str(self._path))
+                except StorageError:
+                    if conn is not None:
+                        if self._conn is conn:
+                            self._conn = None
+                        with contextlib.suppress(Exception):
+                            await conn.close()
+                    raise
+                except Exception as exc:
+                    if conn is not None:
+                        if self._conn is conn:
+                            self._conn = None
+                        with contextlib.suppress(Exception):
+                            await conn.close()
+                    raise StorageError(f"Failed to initialise database: {exc}") from exc
 
     @property
     def initialized(self) -> bool:
@@ -250,16 +276,17 @@ class DatabaseManager:
         Returns False if no observation with that id exists.
         """
         conn = await self._ensure_init()
-        try:
-            async with conn.execute(
-                "UPDATE observations SET valid_from = ?, valid_until = ? WHERE id = ?",
-                (valid_from, valid_until, obs_id),
-            ) as cur:
-                updated = cur.rowcount > 0
-            await conn.commit()
-            return updated
-        except Exception as exc:
-            raise StorageError(f"set_validity_window failed: {exc}") from exc
+        async with self._write_lock:
+            try:
+                async with conn.execute(
+                    "UPDATE observations SET valid_from = ?, valid_until = ? WHERE id = ?",
+                    (valid_from, valid_until, obs_id),
+                ) as cur:
+                    updated = cur.rowcount > 0
+                await conn.commit()
+                return updated
+            except Exception as exc:
+                raise StorageError(f"set_validity_window failed: {exc}") from exc
 
     async def expire_observation(self, obs_id: int, expires_at: float) -> bool:
         """Force an observation's expiry timestamp.
@@ -270,16 +297,17 @@ class DatabaseManager:
         observation with that id exists.
         """
         conn = await self._ensure_init()
-        try:
-            async with conn.execute(
-                "UPDATE observations SET expires_at = ? WHERE id = ?",
-                (expires_at, obs_id),
-            ) as cur:
-                updated = cur.rowcount > 0
-            await conn.commit()
-            return updated
-        except Exception as exc:
-            raise StorageError(f"expire_observation failed: {exc}") from exc
+        async with self._write_lock:
+            try:
+                async with conn.execute(
+                    "UPDATE observations SET expires_at = ? WHERE id = ?",
+                    (expires_at, obs_id),
+                ) as cur:
+                    updated = cur.rowcount > 0
+                await conn.commit()
+                return updated
+            except Exception as exc:
+                raise StorageError(f"expire_observation failed: {exc}") from exc
 
     async def set_observed_at_for_source(
         self, source_id: str, observed_at: float
@@ -290,16 +318,17 @@ class DatabaseManager:
         that is only known after ingestion. Returns the number of rows updated.
         """
         conn = await self._ensure_init()
-        try:
-            async with conn.execute(
-                "UPDATE observations SET observed_at = ? WHERE source_id = ?",
-                (observed_at, source_id),
-            ) as cur:
-                updated = cur.rowcount
-            await conn.commit()
-            return updated
-        except Exception as exc:
-            raise StorageError(f"set_observed_at_for_source failed: {exc}") from exc
+        async with self._write_lock:
+            try:
+                async with conn.execute(
+                    "UPDATE observations SET observed_at = ? WHERE source_id = ?",
+                    (observed_at, source_id),
+                ) as cur:
+                    updated = cur.rowcount
+                await conn.commit()
+                return updated
+            except Exception as exc:
+                raise StorageError(f"set_observed_at_for_source failed: {exc}") from exc
 
     async def maybe_purge_expired(self, throttle_seconds: int = 300) -> int:
         """Delete expired observations, at most once per throttle window.
@@ -311,13 +340,27 @@ class DatabaseManager:
         if now - self._last_purge < throttle_seconds:
             return 0
         self._last_purge = now
-        count = await self._purge_expired()
-        return count
+        await self._ensure_init()
+        async with self._write_lock:
+            return await self._purge_expired_locked(now)
 
     async def _purge_expired(self) -> int:
-        """Delete observations whose TTL has elapsed and clean up FTS index."""
+        """Delete expired observations with the write lock acquired here."""
         now = time.time()
-        conn = await self._ensure_init()
+        await self._ensure_init()
+        async with self._write_lock:
+            return await self._purge_expired_locked(now)
+
+    async def _purge_expired_locked(self, now: float) -> int:
+        """Delete observations whose TTL has elapsed and clean up FTS index.
+
+        Assumes ``_write_lock`` is already held by the caller. Because
+        ``close()`` is serialized through the same write lock, ``self._conn``
+        cannot be torn down while the lock is held.
+        """
+        conn = self._conn
+        if conn is None:
+            return 0
         try:
             async with conn.execute(
                 "SELECT id FROM observations WHERE expires_at IS NOT NULL AND expires_at < ?",
@@ -328,15 +371,19 @@ class DatabaseManager:
                 return 0
             placeholders = ",".join("?" * len(expired_ids))
             await conn.execute(
-                f"DELETE FROM observations WHERE id IN ({placeholders})", expired_ids
+                f"DELETE FROM observations WHERE id IN ({placeholders})",
+                expired_ids,
             )
             await conn.execute(
-                f"DELETE FROM content_fts WHERE obs_id IN ({placeholders})", expired_ids
+                f"DELETE FROM content_fts WHERE obs_id IN ({placeholders})",
+                expired_ids,
             )
             await conn.commit()
             log.info("db_purge_expired", count=len(expired_ids))
             return len(expired_ids)
         except Exception as exc:
+            with contextlib.suppress(Exception):
+                await conn.rollback()
             log.warning("db_purge_failed", error=str(exc))
             return 0
 
@@ -351,47 +398,48 @@ class DatabaseManager:
         Returns the number of rows superseded.
         """
         conn = await self._ensure_init()
-        try:
-            await conn.execute("BEGIN")
-            if exclude_id is not None:
-                async with conn.execute(
-                    """SELECT id, session_id FROM observations
-                       WHERE source_id = ? AND type = 'entity_content'
-                         AND status = 'active' AND id != ?""",
-                    (source_uri, exclude_id),
-                ) as cur:
-                    rows = await cur.fetchall()
-            else:
-                async with conn.execute(
-                    """SELECT id, session_id FROM observations
-                       WHERE source_id = ? AND type = 'entity_content'
-                         AND status = 'active'""",
-                    (source_uri,),
-                ) as cur:
-                    rows = await cur.fetchall()
-            ids = [r[0] for r in rows]
-            if not ids:
+        async with self._write_lock:
+            try:
+                await conn.execute("BEGIN")
+                if exclude_id is not None:
+                    async with conn.execute(
+                        """SELECT id, session_id FROM observations
+                           WHERE source_id = ? AND type = 'entity_content'
+                             AND status = 'active' AND id != ?""",
+                        (source_uri, exclude_id),
+                    ) as cur:
+                        rows = await cur.fetchall()
+                else:
+                    async with conn.execute(
+                        """SELECT id, session_id FROM observations
+                           WHERE source_id = ? AND type = 'entity_content'
+                             AND status = 'active'""",
+                        (source_uri,),
+                    ) as cur:
+                        rows = await cur.fetchall()
+                ids = [r[0] for r in rows]
+                if not ids:
+                    await conn.rollback()
+                    return 0
+                placeholders = ",".join("?" * len(ids))
+                await conn.execute(
+                    f"UPDATE observations SET status = 'superseded' WHERE id IN ({placeholders})",
+                    ids,
+                )
+                await conn.execute(
+                    f"DELETE FROM content_fts WHERE obs_id IN ({placeholders})", ids
+                )
+                for r in rows:
+                    if r[1] is not None:
+                        await conn.execute(
+                            "DELETE FROM summaries WHERE session_id = ?", (r[1],)
+                        )
+                await conn.commit()
+                log.info("db_superseded", source_uri=source_uri, count=len(ids))
+                return len(ids)
+            except Exception as exc:
                 await conn.rollback()
-                return 0
-            placeholders = ",".join("?" * len(ids))
-            await conn.execute(
-                f"UPDATE observations SET status = 'superseded' WHERE id IN ({placeholders})",
-                ids,
-            )
-            await conn.execute(
-                f"DELETE FROM content_fts WHERE obs_id IN ({placeholders})", ids
-            )
-            for r in rows:
-                if r[1] is not None:
-                    await conn.execute(
-                        "DELETE FROM summaries WHERE session_id = ?", (r[1],)
-                    )
-            await conn.commit()
-            log.info("db_superseded", source_uri=source_uri, count=len(ids))
-            return len(ids)
-        except Exception as exc:
-            await conn.rollback()
-            raise StorageError(f"supersede_by_source failed: {exc}") from exc
+                raise StorageError(f"supersede_by_source failed: {exc}") from exc
 
     async def archive_observations(self, obs_ids: list[int]) -> int:
         """Archive observations without destroying their text.
@@ -403,26 +451,30 @@ class DatabaseManager:
         if not obs_ids:
             return 0
         conn = await self._ensure_init()
-        try:
-            await conn.execute("BEGIN")
-            placeholders = ",".join("?" * len(obs_ids))
-            await conn.execute(
-                f"UPDATE observations SET status = 'archived' WHERE id IN ({placeholders})",
-                obs_ids,
-            )
-            await conn.execute(
-                f"DELETE FROM content_fts WHERE obs_id IN ({placeholders})", obs_ids
-            )
-            await conn.commit()
-            return len(obs_ids)
-        except Exception as exc:
-            await conn.rollback()
-            raise StorageError(f"archive_observations failed: {exc}") from exc
+        async with self._write_lock:
+            try:
+                await conn.execute("BEGIN")
+                placeholders = ",".join("?" * len(obs_ids))
+                await conn.execute(
+                    f"UPDATE observations SET status = 'archived' WHERE id IN ({placeholders})",
+                    obs_ids,
+                )
+                await conn.execute(
+                    f"DELETE FROM content_fts WHERE obs_id IN ({placeholders})", obs_ids
+                )
+                await conn.commit()
+                return len(obs_ids)
+            except Exception as exc:
+                await conn.rollback()
+                raise StorageError(f"archive_observations failed: {exc}") from exc
 
     async def close(self) -> None:
-        if self._conn:
-            await self._conn.close()
-            self._conn = None
+        """Close the shared connection without racing initialization or writes."""
+        async with self._init_lock:
+            async with self._write_lock:
+                if self._conn:
+                    await self._conn.close()
+                    self._conn = None
 
     async def __aenter__(self) -> "DatabaseManager":
         await self.init()
@@ -435,17 +487,22 @@ class DatabaseManager:
 
     async def delete(self, id: int) -> bool:
         conn = await self._ensure_init()
-        try:
-            async with conn.execute(
-                "DELETE FROM observations WHERE id = ?", (id,)
-            ) as cur:
-                deleted = cur.rowcount > 0
-            if deleted:
-                await conn.execute("DELETE FROM content_fts WHERE obs_id = ?", (id,))
-            await conn.commit()
-            return deleted
-        except Exception as exc:
-            raise StorageError(f"Delete failed: {exc}") from exc
+        async with self._write_lock:
+            try:
+                async with conn.execute(
+                    "DELETE FROM observations WHERE id = ?", (id,)
+                ) as cur:
+                    deleted = cur.rowcount > 0
+                if deleted:
+                    await conn.execute(
+                        "DELETE FROM content_fts WHERE obs_id = ?", (id,)
+                    )
+                await conn.commit()
+                return deleted
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    await conn.rollback()
+                raise StorageError(f"Delete failed: {exc}") from exc
 
     async def health(self) -> bool:
         try:
@@ -460,29 +517,31 @@ class DatabaseManager:
 
     async def create_session(self, correlation_id: str | None = None) -> int:
         conn = await self._ensure_init()
-        try:
-            async with conn.execute(
-                "INSERT INTO sessions (started_at, correlation_id) VALUES (?, ?)",
-                (time.time(), correlation_id),
-            ) as cur:
-                session_id = cur.lastrowid
-            await conn.commit()
-            log.info("session_created", session_id=session_id)
-            return session_id
-        except Exception as exc:
-            raise StorageError(f"create_session failed: {exc}") from exc
+        async with self._write_lock:
+            try:
+                async with conn.execute(
+                    "INSERT INTO sessions (started_at, correlation_id) VALUES (?, ?)",
+                    (time.time(), correlation_id),
+                ) as cur:
+                    session_id = cur.lastrowid
+                await conn.commit()
+                log.info("session_created", session_id=session_id)
+                return session_id
+            except Exception as exc:
+                raise StorageError(f"create_session failed: {exc}") from exc
 
     async def close_session(self, session_id: int, summary: str) -> None:
         conn = await self._ensure_init()
-        try:
-            await conn.execute(
-                "UPDATE sessions SET ended_at = ?, summary = ? WHERE id = ?",
-                (time.time(), summary, session_id),
-            )
-            await conn.commit()
-            log.info("session_closed", session_id=session_id)
-        except Exception as exc:
-            raise StorageError(f"close_session failed: {exc}") from exc
+        async with self._write_lock:
+            try:
+                await conn.execute(
+                    "UPDATE sessions SET ended_at = ?, summary = ? WHERE id = ?",
+                    (time.time(), summary, session_id),
+                )
+                await conn.commit()
+                log.info("session_closed", session_id=session_id)
+            except Exception as exc:
+                raise StorageError(f"close_session failed: {exc}") from exc
 
     async def list_recent_sessions(self, limit: int = 20) -> list[dict]:
         """Return recent sessions with counts of observations whose status is active.
@@ -543,84 +602,82 @@ class DatabaseManager:
         conn = await self._ensure_init()
         content_hash = hashlib.sha256(content.encode()).hexdigest()
         confidence = max(0.0, min(confidence, 1.0))
-        await self._write_lock.acquire()
-        try:
-            # BEGIN IMMEDIATE takes the write lock up front so the dedup check
-            # and the insert are atomic — two concurrent writers can no longer
-            # both miss the dedup and create duplicate rows (SF-8).
-            await conn.execute("BEGIN IMMEDIATE")
-            async with conn.execute(
-                """SELECT id FROM observations
-                   WHERE content_hash = ? AND session_id IS ? AND type = ?
-                     AND source_id IS ? AND source_span IS ? AND observed_at IS ?
-                     AND valid_from IS ? AND valid_until IS ? AND confidence = ?
-                     AND trust_level = ? AND sensitivity = ? AND status = ?
-                     AND slot_key IS ?""",
-                (
-                    content_hash,
-                    session_id,
-                    obs_type,
-                    source_id,
-                    source_span,
-                    observed_at,
-                    valid_from,
-                    valid_until,
-                    confidence,
-                    trust_level,
-                    sensitivity,
-                    status,
-                    slot_key,
-                ),
-            ) as cur:
-                existing = await cur.fetchone()
-            if existing:
-                log.debug("obs_dedup", content_hash=content_hash[:8])
+        async with self._write_lock:
+            try:
+                # BEGIN IMMEDIATE takes the write lock up front so the dedup check
+                # and the insert are atomic — two concurrent writers can no longer
+                # both miss the dedup and create duplicate rows (SF-8).
+                await conn.execute("BEGIN IMMEDIATE")
+                async with conn.execute(
+                    """SELECT id FROM observations
+                       WHERE content_hash = ? AND session_id IS ? AND type = ?
+                         AND source_id IS ? AND source_span IS ? AND observed_at IS ?
+                         AND valid_from IS ? AND valid_until IS ? AND confidence = ?
+                         AND trust_level = ? AND sensitivity = ? AND status = ?
+                         AND slot_key IS ?""",
+                    (
+                        content_hash,
+                        session_id,
+                        obs_type,
+                        source_id,
+                        source_span,
+                        observed_at,
+                        valid_from,
+                        valid_until,
+                        confidence,
+                        trust_level,
+                        sensitivity,
+                        status,
+                        slot_key,
+                    ),
+                ) as cur:
+                    existing = await cur.fetchone()
+                if existing:
+                    log.debug("obs_dedup", content_hash=content_hash[:8])
+                    await conn.commit()
+                    return existing[0]
+                # Set TTL only for regular observations (not entity_content or session_note)
+                expires_at: float | None = None
+                if obs_type == "observation" and SUPERMEM_OBS_TTL_DAYS > 0:
+                    expires_at = time.time() + SUPERMEM_OBS_TTL_DAYS * 86400
+                async with conn.execute(
+                    """INSERT INTO observations
+                       (session_id, content, content_hash, tier_used, latency_ms, tool_name,
+                        type, source_id, source_span, observed_at, valid_from, valid_until,
+                        confidence, trust_level, sensitivity, status, expires_at, slot_key)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        session_id,
+                        content,
+                        content_hash,
+                        tier_used,
+                        latency_ms,
+                        tool_name,
+                        obs_type,
+                        source_id,
+                        source_span,
+                        observed_at,
+                        valid_from,
+                        valid_until,
+                        confidence,
+                        trust_level,
+                        sensitivity,
+                        status,
+                        expires_at,
+                        slot_key,
+                    ),
+                ) as cur:
+                    obs_id = cur.lastrowid
+                if status == "active":
+                    await conn.execute(
+                        "INSERT INTO content_fts (obs_id, content) VALUES (?, ?)",
+                        (obs_id, content),
+                    )
                 await conn.commit()
-                return existing[0]
-            # Set TTL only for regular observations (not entity_content or session_note)
-            expires_at: float | None = None
-            if obs_type == "observation" and SUPERMEM_OBS_TTL_DAYS > 0:
-                expires_at = time.time() + SUPERMEM_OBS_TTL_DAYS * 86400
-            async with conn.execute(
-                """INSERT INTO observations
-                   (session_id, content, content_hash, tier_used, latency_ms, tool_name,
-                    type, source_id, source_span, observed_at, valid_from, valid_until,
-                    confidence, trust_level, sensitivity, status, expires_at, slot_key)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    session_id,
-                    content,
-                    content_hash,
-                    tier_used,
-                    latency_ms,
-                    tool_name,
-                    obs_type,
-                    source_id,
-                    source_span,
-                    observed_at,
-                    valid_from,
-                    valid_until,
-                    confidence,
-                    trust_level,
-                    sensitivity,
-                    status,
-                    expires_at,
-                    slot_key,
-                ),
-            ) as cur:
-                obs_id = cur.lastrowid
-            if status == "active":
-                await conn.execute(
-                    "INSERT INTO content_fts (obs_id, content) VALUES (?, ?)",
-                    (obs_id, content),
-                )
-            await conn.commit()
-            return obs_id
-        except Exception as exc:
-            await conn.rollback()
-            raise StorageError(f"write_observation failed: {exc}") from exc
-        finally:
-            self._write_lock.release()
+                return obs_id
+            except Exception as exc:
+                await conn.rollback()
+                raise StorageError(f"write_observation failed: {exc}") from exc
 
     async def write_belief_update(
         self,
@@ -659,135 +716,133 @@ class DatabaseManager:
         conn = await self._ensure_init()
         content_hash = hashlib.sha256(content.encode()).hexdigest()
         confidence = max(0.0, min(confidence, 1.0))
-        await self._write_lock.acquire()
-        try:
-            await conn.execute("BEGIN IMMEDIATE")
-            active_for_slot: list[int] = []
-            if slot_key is not None:
-                async with conn.execute(
-                    """SELECT id FROM observations
-                       WHERE slot_key = ? AND status = 'active'
-                       ORDER BY id""",
-                    (slot_key,),
-                ) as cur:
-                    active_for_slot = [int(row[0]) for row in await cur.fetchall()]
-
-            if expected_obs_id is not None:
+        async with self._write_lock:
+            try:
+                await conn.execute("BEGIN IMMEDIATE")
+                active_for_slot: list[int] = []
                 if slot_key is not None:
-                    current_id = active_for_slot[-1] if active_for_slot else None
-                    if current_id != expected_obs_id:
-                        await conn.rollback()
-                        raise ConflictError(
-                            "Stale belief revision: "
-                            f"expected {expected_obs_id}, current {current_id}"
-                        )
-                elif replaces_obs_id is not None:
+                    async with conn.execute(
+                        """SELECT id FROM observations
+                           WHERE slot_key = ? AND status = 'active'
+                           ORDER BY id""",
+                        (slot_key,),
+                    ) as cur:
+                        active_for_slot = [int(row[0]) for row in await cur.fetchall()]
+
+                if expected_obs_id is not None:
+                    if slot_key is not None:
+                        current_id = active_for_slot[-1] if active_for_slot else None
+                        if current_id != expected_obs_id:
+                            await conn.rollback()
+                            raise ConflictError(
+                                "Stale belief revision: "
+                                f"expected {expected_obs_id}, current {current_id}"
+                            )
+                    elif replaces_obs_id is not None:
+                        async with conn.execute(
+                            "SELECT status FROM observations WHERE id = ?",
+                            (replaces_obs_id,),
+                        ) as cur:
+                            target = await cur.fetchone()
+                        if (
+                            target is None
+                            or target[0] != "active"
+                            or replaces_obs_id != expected_obs_id
+                        ):
+                            await conn.rollback()
+                            raise ConflictError(
+                                "Stale belief revision: replacement target is no longer active"
+                            )
+
+                expires_at: float | None = None
+                if obs_type == "observation" and SUPERMEM_OBS_TTL_DAYS > 0:
+                    expires_at = time.time() + SUPERMEM_OBS_TTL_DAYS * 86400
+                async with conn.execute(
+                    """INSERT INTO observations
+                       (session_id, content, content_hash, tier_used, latency_ms,
+                        tool_name, type, source_id, source_span, observed_at,
+                        valid_from, valid_until, confidence, trust_level, sensitivity,
+                        status, expires_at, slot_key, replaces_obs_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        session_id,
+                        content,
+                        content_hash,
+                        tier_used,
+                        latency_ms,
+                        tool_name,
+                        obs_type,
+                        source_id,
+                        source_span,
+                        observed_at,
+                        valid_from,
+                        valid_until,
+                        confidence,
+                        trust_level,
+                        sensitivity,
+                        "active",
+                        expires_at,
+                        slot_key,
+                        replaces_obs_id,
+                    ),
+                ) as cur:
+                    new_id = int(cur.lastrowid)
+                await conn.execute(
+                    "INSERT INTO content_fts (obs_id, content) VALUES (?, ?)",
+                    (new_id, content),
+                )
+
+                prior_ids = [oid for oid in active_for_slot if oid != new_id]
+                if replaces_obs_id is not None and replaces_obs_id != new_id:
                     async with conn.execute(
                         "SELECT status FROM observations WHERE id = ?",
                         (replaces_obs_id,),
                     ) as cur:
                         target = await cur.fetchone()
                     if (
-                        target is None
-                        or target[0] != "active"
-                        or replaces_obs_id != expected_obs_id
+                        target is not None
+                        and target[0] == "active"
+                        and replaces_obs_id not in prior_ids
                     ):
-                        await conn.rollback()
-                        raise ConflictError(
-                            "Stale belief revision: replacement target is no longer active"
-                        )
+                        prior_ids.append(replaces_obs_id)
 
-            expires_at: float | None = None
-            if obs_type == "observation" and SUPERMEM_OBS_TTL_DAYS > 0:
-                expires_at = time.time() + SUPERMEM_OBS_TTL_DAYS * 86400
-            async with conn.execute(
-                """INSERT INTO observations
-                   (session_id, content, content_hash, tier_used, latency_ms,
-                    tool_name, type, source_id, source_span, observed_at,
-                    valid_from, valid_until, confidence, trust_level, sensitivity,
-                    status, expires_at, slot_key, replaces_obs_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    session_id,
-                    content,
-                    content_hash,
-                    tier_used,
-                    latency_ms,
-                    tool_name,
-                    obs_type,
-                    source_id,
-                    source_span,
-                    observed_at,
-                    valid_from,
-                    valid_until,
-                    confidence,
-                    trust_level,
-                    sensitivity,
-                    "active",
-                    expires_at,
-                    slot_key,
-                    replaces_obs_id,
-                ),
-            ) as cur:
-                new_id = int(cur.lastrowid)
-            await conn.execute(
-                "INSERT INTO content_fts (obs_id, content) VALUES (?, ?)",
-                (new_id, content),
-            )
-
-            prior_ids = [oid for oid in active_for_slot if oid != new_id]
-            if replaces_obs_id is not None and replaces_obs_id != new_id:
-                async with conn.execute(
-                    "SELECT status FROM observations WHERE id = ?",
-                    (replaces_obs_id,),
-                ) as cur:
-                    target = await cur.fetchone()
-                if (
-                    target is not None
-                    and target[0] == "active"
-                    and replaces_obs_id not in prior_ids
-                ):
-                    prior_ids.append(replaces_obs_id)
-
-            revision_ts = (
-                valid_from
-                if valid_from is not None
-                else (observed_at if observed_at is not None else time.time())
-            )
-            for prior_id in prior_ids:
-                reason = f"superseded_by:{new_id}"
-                if slot_key is not None:
-                    reason += f":slot:{slot_key}"
-                await conn.execute(
-                    """UPDATE observations
-                       SET status = 'superseded',
-                           valid_until = COALESCE(valid_until, ?),
-                           superseded_by = ?
-                       WHERE id = ?""",
-                    (revision_ts, new_id, prior_id),
+                revision_ts = (
+                    valid_from
+                    if valid_from is not None
+                    else (observed_at if observed_at is not None else time.time())
                 )
-                await conn.execute(
-                    "DELETE FROM content_fts WHERE obs_id = ?", (prior_id,)
+                for prior_id in prior_ids:
+                    reason = f"superseded_by:{new_id}"
+                    if slot_key is not None:
+                        reason += f":slot:{slot_key}"
+                    await conn.execute(
+                        """UPDATE observations
+                           SET status = 'superseded',
+                               valid_until = COALESCE(valid_until, ?),
+                               superseded_by = ?
+                           WHERE id = ?""",
+                        (revision_ts, new_id, prior_id),
+                    )
+                    await conn.execute(
+                        "DELETE FROM content_fts WHERE obs_id = ?", (prior_id,)
+                    )
+                    await conn.execute(
+                        "INSERT INTO retraction_audit (obs_id, reason) VALUES (?, ?)",
+                        (prior_id, reason),
+                    )
+                await conn.commit()
+                log.info(
+                    "belief_update_written",
+                    obs_id=new_id,
+                    superseded=len(prior_ids),
+                    slot_key=slot_key,
                 )
-                await conn.execute(
-                    "INSERT INTO retraction_audit (obs_id, reason) VALUES (?, ?)",
-                    (prior_id, reason),
-                )
-            await conn.commit()
-            log.info(
-                "belief_update_written",
-                obs_id=new_id,
-                superseded=len(prior_ids),
-                slot_key=slot_key,
-            )
-            return new_id, prior_ids
-        except ConflictError:
-            raise
-        except Exception as exc:
-            await conn.rollback()
-            raise StorageError(f"write_belief_update failed: {exc}") from exc
-        finally:
-            self._write_lock.release()
+                return new_id, prior_ids
+            except ConflictError:
+                raise
+            except Exception as exc:
+                await conn.rollback()
+                raise StorageError(f"write_belief_update failed: {exc}") from exc
 
     async def get_revision_history(self, obs_id: int) -> list[dict[str, Any]]:
         """Return the full chronological revision chain containing ``obs_id``."""
@@ -1250,36 +1305,38 @@ class DatabaseManager:
         self, name: str, file_path: str, wikilink_count: int = 0
     ) -> None:
         conn = await self._ensure_init()
-        try:
-            await conn.execute(
-                """INSERT INTO entity_metadata (name, file_path, last_indexed, wikilink_count)
-                   VALUES (?, ?, ?, ?)
-                   ON CONFLICT(name) DO UPDATE SET
-                       file_path = excluded.file_path,
-                       last_indexed = excluded.last_indexed,
-                       wikilink_count = excluded.wikilink_count""",
-                (name, file_path, time.time(), wikilink_count),
-            )
-            await conn.commit()
-        except Exception as exc:
-            raise StorageError(f"upsert_entity failed: {exc}") from exc
+        async with self._write_lock:
+            try:
+                await conn.execute(
+                    """INSERT INTO entity_metadata (name, file_path, last_indexed, wikilink_count)
+                       VALUES (?, ?, ?, ?)
+                       ON CONFLICT(name) DO UPDATE SET
+                           file_path = excluded.file_path,
+                           last_indexed = excluded.last_indexed,
+                           wikilink_count = excluded.wikilink_count""",
+                    (name, file_path, time.time(), wikilink_count),
+                )
+                await conn.commit()
+            except Exception as exc:
+                raise StorageError(f"upsert_entity failed: {exc}") from exc
 
     async def upsert_entity_edge(
         self, src: str, dst: str, anchor: str | None = None
     ) -> None:
         """Insert or update a directed edge between two entity names."""
         conn = await self._ensure_init()
-        try:
-            await conn.execute(
-                """INSERT INTO entity_edges (src, dst, anchor)
-                   VALUES (?, ?, ?)
-                   ON CONFLICT (src, dst) DO UPDATE SET
-                       anchor = excluded.anchor""",
-                (src, dst, anchor),
-            )
-            await conn.commit()
-        except Exception as exc:
-            raise StorageError(f"upsert_entity_edge failed: {exc}") from exc
+        async with self._write_lock:
+            try:
+                await conn.execute(
+                    """INSERT INTO entity_edges (src, dst, anchor)
+                       VALUES (?, ?, ?)
+                       ON CONFLICT (src, dst) DO UPDATE SET
+                           anchor = excluded.anchor""",
+                    (src, dst, anchor),
+                )
+                await conn.commit()
+            except Exception as exc:
+                raise StorageError(f"upsert_entity_edge failed: {exc}") from exc
 
     async def replace_entity_edges(
         self, src: str, edges: list[tuple[str, str | None]]
@@ -1290,44 +1347,44 @@ class DatabaseManager:
         one IMMEDIATE transaction so a failed write cannot leave partial edges.
         """
         conn = await self._ensure_init()
-        await self._write_lock.acquire()
-        try:
-            await conn.execute("BEGIN IMMEDIATE")
-            await conn.execute("DELETE FROM entity_edges WHERE src = ?", (src,))
-            for dst, anchor in edges:
-                await conn.execute(
-                    """INSERT INTO entity_edges (src, dst, anchor)
-                       VALUES (?, ?, ?)
-                       ON CONFLICT (src, dst) DO UPDATE SET
-                           anchor = excluded.anchor""",
-                    (src, dst, anchor),
-                )
-            await conn.commit()
-        except Exception as exc:
-            await conn.rollback()
-            raise StorageError(f"replace_entity_edges failed: {exc}") from exc
-        finally:
-            self._write_lock.release()
+        async with self._write_lock:
+            try:
+                await conn.execute("BEGIN IMMEDIATE")
+                await conn.execute("DELETE FROM entity_edges WHERE src = ?", (src,))
+                for dst, anchor in edges:
+                    await conn.execute(
+                        """INSERT INTO entity_edges (src, dst, anchor)
+                           VALUES (?, ?, ?)
+                           ON CONFLICT (src, dst) DO UPDATE SET
+                               anchor = excluded.anchor""",
+                        (src, dst, anchor),
+                    )
+                await conn.commit()
+            except Exception as exc:
+                await conn.rollback()
+                raise StorageError(f"replace_entity_edges failed: {exc}") from exc
 
     async def remove_edges_from(self, src: str) -> None:
         """Remove all outgoing edges from an entity name."""
         conn = await self._ensure_init()
-        try:
-            await conn.execute("DELETE FROM entity_edges WHERE src = ?", (src,))
-            await conn.commit()
-        except Exception as exc:
-            raise StorageError(f"remove_edges_from failed: {exc}") from exc
+        async with self._write_lock:
+            try:
+                await conn.execute("DELETE FROM entity_edges WHERE src = ?", (src,))
+                await conn.commit()
+            except Exception as exc:
+                raise StorageError(f"remove_edges_from failed: {exc}") from exc
 
     async def remove_entity_edges(self, name: str) -> None:
         """Remove all incoming and outgoing edges for an entity name."""
         conn = await self._ensure_init()
-        try:
-            await conn.execute(
-                "DELETE FROM entity_edges WHERE src = ? OR dst = ?", (name, name)
-            )
-            await conn.commit()
-        except Exception as exc:
-            raise StorageError(f"remove_entity_edges failed: {exc}") from exc
+        async with self._write_lock:
+            try:
+                await conn.execute(
+                    "DELETE FROM entity_edges WHERE src = ? OR dst = ?", (name, name)
+                )
+                await conn.commit()
+            except Exception as exc:
+                raise StorageError(f"remove_entity_edges failed: {exc}") from exc
 
     async def expand_entity_names(self, seeds: list[str], hops: int = 2) -> list[str]:
         """Return distinct entity names reachable from seeds within ``hops`` hops.
@@ -1386,36 +1443,35 @@ class DatabaseManager:
         partially deleted state.
         """
         conn = await self._ensure_init()
-        await self._write_lock.acquire()
-        try:
-            await conn.execute("BEGIN IMMEDIATE")
-            await conn.execute(
-                "DELETE FROM entity_edges WHERE src = ? OR dst = ?", (name, name)
-            )
-            async with conn.execute(
-                "DELETE FROM entity_metadata WHERE name = ?", (name,)
-            ) as cur:
-                deleted = cur.rowcount > 0
-            await conn.commit()
-            return deleted
-        except Exception as exc:
-            await conn.rollback()
-            raise StorageError(f"delete_entity_cascade failed: {exc}") from exc
-        finally:
-            self._write_lock.release()
+        async with self._write_lock:
+            try:
+                await conn.execute("BEGIN IMMEDIATE")
+                await conn.execute(
+                    "DELETE FROM entity_edges WHERE src = ? OR dst = ?", (name, name)
+                )
+                async with conn.execute(
+                    "DELETE FROM entity_metadata WHERE name = ?", (name,)
+                ) as cur:
+                    deleted = cur.rowcount > 0
+                await conn.commit()
+                return deleted
+            except Exception as exc:
+                await conn.rollback()
+                raise StorageError(f"delete_entity_cascade failed: {exc}") from exc
 
     async def delete_entity(self, name: str) -> bool:
         """Delete an entity-metadata row by name. Returns False when absent."""
         conn = await self._ensure_init()
-        try:
-            async with conn.execute(
-                "DELETE FROM entity_metadata WHERE name = ?", (name,)
-            ) as cur:
-                deleted = cur.rowcount > 0
-            await conn.commit()
-            return deleted
-        except Exception as exc:
-            raise StorageError(f"delete_entity failed: {exc}") from exc
+        async with self._write_lock:
+            try:
+                async with conn.execute(
+                    "DELETE FROM entity_metadata WHERE name = ?", (name,)
+                ) as cur:
+                    deleted = cur.rowcount > 0
+                await conn.commit()
+                return deleted
+            except Exception as exc:
+                raise StorageError(f"delete_entity failed: {exc}") from exc
 
     async def entities_for_obs_ids(self, obs_ids: list[int]) -> list[str]:
         """Look up entity names that appear in observations — for graph expansion seed."""
@@ -1482,17 +1538,18 @@ class DatabaseManager:
         if not content:
             raise StorageError("Refusing to persist empty or entirely private summary")
         conn = await self._ensure_init()
-        try:
-            async with conn.execute(
-                """INSERT INTO summaries (session_id, content, obs_ids_compressed)
-                   VALUES (?, ?, ?)""",
-                (session_id, content, json.dumps(obs_ids_compressed)),
-            ) as cur:
-                row_id = cur.lastrowid
-            await conn.commit()
-            return row_id
-        except Exception as exc:
-            raise StorageError(f"write_summary failed: {exc}") from exc
+        async with self._write_lock:
+            try:
+                async with conn.execute(
+                    """INSERT INTO summaries (session_id, content, obs_ids_compressed)
+                       VALUES (?, ?, ?)""",
+                    (session_id, content, json.dumps(obs_ids_compressed)),
+                ) as cur:
+                    row_id = cur.lastrowid
+                await conn.commit()
+                return row_id
+            except Exception as exc:
+                raise StorageError(f"write_summary failed: {exc}") from exc
 
     async def get_recent_observations(
         self, session_id: int, limit: int = 50
@@ -1512,37 +1569,41 @@ class DatabaseManager:
     async def retract_observation(self, obs_id: int, reason: str | None = None) -> bool:
         """Mark an observation retracted and store a non-retrievable audit reason."""
         conn = await self._ensure_init()
-        try:
-            await conn.execute("BEGIN")
-            async with conn.execute(
-                "SELECT session_id FROM observations WHERE id = ?", (obs_id,)
-            ) as cur:
-                row = await cur.fetchone()
-            if not row:
+        async with self._write_lock:
+            try:
+                await conn.execute("BEGIN")
+                async with conn.execute(
+                    "SELECT session_id FROM observations WHERE id = ?", (obs_id,)
+                ) as cur:
+                    row = await cur.fetchone()
+                if not row:
+                    await conn.rollback()
+                    return False
+                session_id = row[0]
+                await conn.execute(
+                    "UPDATE observations SET status = 'retracted' WHERE id = ?",
+                    (obs_id,),
+                )
+                await conn.execute(
+                    "DELETE FROM content_fts WHERE obs_id = ?", (obs_id,)
+                )
+                if session_id is not None:
+                    await conn.execute(
+                        "UPDATE sessions SET summary = NULL WHERE id = ?", (session_id,)
+                    )
+                    await conn.execute(
+                        "DELETE FROM summaries WHERE session_id = ?", (session_id,)
+                    )
+                if reason:
+                    await conn.execute(
+                        "INSERT INTO retraction_audit (obs_id, reason) VALUES (?, ?)",
+                        (obs_id, reason),
+                    )
+                await conn.commit()
+                return True
+            except Exception as exc:
                 await conn.rollback()
-                return False
-            session_id = row[0]
-            await conn.execute(
-                "UPDATE observations SET status = 'retracted' WHERE id = ?", (obs_id,)
-            )
-            await conn.execute("DELETE FROM content_fts WHERE obs_id = ?", (obs_id,))
-            if session_id is not None:
-                await conn.execute(
-                    "UPDATE sessions SET summary = NULL WHERE id = ?", (session_id,)
-                )
-                await conn.execute(
-                    "DELETE FROM summaries WHERE session_id = ?", (session_id,)
-                )
-            if reason:
-                await conn.execute(
-                    "INSERT INTO retraction_audit (obs_id, reason) VALUES (?, ?)",
-                    (obs_id, reason),
-                )
-            await conn.commit()
-            return True
-        except Exception as exc:
-            await conn.rollback()
-            raise StorageError(f"retract_observation failed: {exc}") from exc
+                raise StorageError(f"retract_observation failed: {exc}") from exc
 
     async def get_recent_observations_by_age(
         self, days: int = 7, limit: int = 500
@@ -1569,3 +1630,30 @@ class DatabaseManager:
             await self.init()
         assert self._conn is not None
         return self._conn
+
+
+async def backup_database_file(source_path: Path, target_path: Path) -> Path:
+    """Write a consistent online-backup snapshot of a SQLite database file.
+
+    This uses dedicated short-lived connections, so it is suitable for the CLI
+    when no long-lived :class:`DatabaseManager` exists. SQLite's backup API
+    produces a transactionally consistent copy that includes committed data
+    still resident in the source database's WAL.
+    """
+    source_path = Path(source_path)
+    target_path = Path(target_path)
+    if not source_path.exists():
+        raise FileNotFoundError(source_path)
+    if target_path.resolve() == source_path.resolve():
+        raise ValueError("backup target must differ from the source database path")
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    source = await aiosqlite.connect(source_path)
+    try:
+        target = await aiosqlite.connect(target_path)
+        try:
+            await source.backup(target)
+        finally:
+            await target.close()
+    finally:
+        await source.close()
+    return target_path

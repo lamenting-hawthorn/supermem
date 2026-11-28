@@ -56,6 +56,10 @@ class VectorStore(Protocol):
         """Return ``(observation_id, distance)`` pairs ordered by relevance."""
         ...
 
+    async def has_any_vectors(self) -> bool:
+        """Whether the derived vector cache currently contains any chunks."""
+        ...
+
     async def delete_by_source(self, source_uri: str) -> None:
         """Delete all vector chunks for a source."""
         ...

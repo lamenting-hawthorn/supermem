@@ -192,8 +192,8 @@ def vector_max_distance_from_env() -> float | None:
 
 SUPERMEM_VECTOR_MAX_DISTANCE: float | None = vector_max_distance_from_env()
 
-# Path of the sqlite-vec store (default: vectors.db beside the main DB so a
-# single backup of ~/.supermem covers everything).
+# Path of the sqlite-vec store (default: vectors.db beside the main DB). This
+# derived cache is rebuildable and is not required in authoritative backups.
 SUPERMEM_VECTORS_PATH: Path = Path(
     os.getenv("SUPERMEM_VECTORS_PATH", str(SUPERMEM_DB_PATH.parent / "vectors.db"))
 )
@@ -212,6 +212,12 @@ SUPERMEM_SANDBOX_TIMEOUT: int = int(os.getenv("SUPERMEM_SANDBOX_TIMEOUT", "20"))
 SUPERMEM_FILE_SIZE_LIMIT: int = 1 * 1024 * 1024
 SUPERMEM_DIR_SIZE_LIMIT: int = 10 * 1024 * 1024
 SUPERMEM_MEMORY_SIZE_LIMIT: int = 100 * 1024 * 1024
+# Maximum vault-file body characters persisted as one entity_content
+# observation. Vector chunking still uses the full privacy-filtered source text;
+# this cap only bounds the FTS/observation representation.
+SUPERMEM_MAX_OBS_CHARS: int = max(
+    1024, int(os.getenv("SUPERMEM_MAX_OBS_CHARS", "65536"))
+)
 
 # ── Capture / compression ─────────────────────────────────────────────────────
 
