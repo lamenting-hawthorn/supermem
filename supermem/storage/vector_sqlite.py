@@ -103,6 +103,18 @@ class SqliteVecManager:
             # Tier disabled: skip embedder resolution entirely so construction
             # never triggers provider I/O or a local model download.
             self._active_identity, self._embed_fn = None, None
+        # Contextual and standard embedders produce incompatible vectors even
+        # at identical provider/model/dim, so the encoding mode is part of the
+        # embedding identity: swapping kinds on an existing store triggers the
+        # same mismatch warning as swapping models. The key is only present
+        # for contextual embedders — absence is the standard encoding, so
+        # pre-upgrade stores (written without the key) do not false-mismatch.
+        if (
+            self._active_identity is not None
+            and self._embed_fn is not None
+            and getattr(self._embed_fn, "embed_documents", None)
+        ):
+            self._active_identity["contextual"] = True
         self._ext_path: str | None = None
         self._initialized = False
         self._stored_identity: dict[str, Any] | None = None
@@ -363,7 +375,20 @@ class SqliteVecManager:
             return
         assert self._embed_fn is not None
         try:
-            vectors = await asyncio.to_thread(self._embed_fn, list(chunks))
+            embed_documents = getattr(self._embed_fn, "embed_documents", None)
+            if callable(embed_documents):
+                # Single-file ingestion is one document: route through the
+                # contextual path so watcher/connector writes are encoded with
+                # the same per-document context as bulk upsert_many ingestion
+                # instead of mixing non-contextual vectors into the store.
+                grouped = await asyncio.to_thread(embed_documents, [list(chunks)])
+                if len(grouped) != 1 or len(grouped[0]) != len(chunks):
+                    raise ValueError(
+                        "embed_documents returned a shape misaligned with its input"
+                    )
+                vectors = list(grouped[0])
+            else:
+                vectors = await asyncio.to_thread(self._embed_fn, list(chunks))
             await asyncio.to_thread(
                 self._write_sync, list(chunks), vectors, obs_id, source_uri
             )
@@ -377,15 +402,89 @@ class SqliteVecManager:
                 error=str(exc),
             )
 
+    async def _embed_flat_batches(self, flat: list[str]) -> list[list[float] | None]:
+        """Standard flattened embedding path: consecutive 64-chunk windows over
+        the flattened input. Per-sub-batch failure isolation: a transient embed
+        error (rate limit, connection reset) drops only that batch's chunks —
+        a single failure must not discard the entire ingest."""
+        assert self._embed_fn is not None
+        vectors: list[list[float] | None] = [None] * len(flat)
+        for i in range(0, len(flat), 64):
+            try:
+                batch = await asyncio.to_thread(self._embed_fn, flat[i : i + 64])
+                vectors[i : i + 64] = batch
+            except VectorDimMismatchError:
+                raise
+            except Exception as exc:
+                log.warning(
+                    "sqlite_vec_embed_batch_failed", batch=i // 64, error=str(exc)
+                )
+        return vectors
+
+    async def _embed_contextual_batches(
+        self,
+        embed_documents: Callable[[list[list[str]]], list[list[list[float]]]],
+        spans: list[tuple[int, int, int | None, str | None]],
+        flat: list[str],
+    ) -> list[list[float] | None]:
+        """Contextual embedding path: chunks grouped per document.
+
+        Each ``upsert_many`` item is one source document's chunk list, so the
+        span boundaries are the document grouping. Consecutive documents are
+        batched under the same 64-chunk budget as the flat path, but a
+        document is never split across batches — splitting would encode the
+        pieces as unrelated documents and destroy the cross-chunk context
+        these embedders exist to capture. Failure isolation mirrors the flat
+        path: a failed batch drops only its own documents' chunks.
+        """
+        vectors: list[list[float] | None] = [None] * len(flat)
+        groups: list[list[int]] = []
+        cur: list[int] = []
+        cur_chunks = 0
+        for idx, (start, end, _obs_id, _source_uri) in enumerate(spans):
+            n = end - start
+            if cur and cur_chunks + n > 64:
+                groups.append(cur)
+                cur, cur_chunks = [], 0
+            cur.append(idx)
+            cur_chunks += n
+        if cur:
+            groups.append(cur)
+
+        for batch_no, group in enumerate(groups):
+            docs = [flat[spans[i][0] : spans[i][1]] for i in group]
+            try:
+                doc_vectors = await asyncio.to_thread(embed_documents, docs)
+                if len(doc_vectors) != len(docs) or any(
+                    len(dv) != len(doc) for dv, doc in zip(doc_vectors, docs)
+                ):
+                    raise ValueError(
+                        "embed_documents returned a shape misaligned with its input"
+                    )
+            except VectorDimMismatchError:
+                raise
+            except Exception as exc:
+                log.warning(
+                    "sqlite_vec_embed_batch_failed", batch=batch_no, error=str(exc)
+                )
+                continue
+            for i, dv in zip(group, doc_vectors):
+                start, end = spans[i][0], spans[i][1]
+                vectors[start:end] = list(dv)
+        return vectors
+
     async def upsert_many(
         self, items: list[tuple[list[str], int | None, str | None]]
     ) -> None:
         """Bulk variant of ``upsert_chunks`` for vault-scale ingestion.
 
-        ``items`` are ``(chunks, obs_id, source_uri)`` triples. Embeds the
-        flattened chunk list in batches so bulk indexing amortizes model
-        forward-pass setup instead of paying per-file call overhead; per-source
-        replacement then runs inside one SQLite transaction.
+        ``items`` are ``(chunks, obs_id, source_uri)`` triples, one per source
+        document. Standard embedders receive the flattened chunk list in
+        batches so bulk indexing amortizes model forward-pass setup instead of
+        paying per-file call overhead; embedders exposing the optional
+        ``embed_documents`` capability instead receive chunks grouped per
+        document. Per-source replacement then runs inside one SQLite
+        transaction.
         """
         if not self.available:
             return
@@ -400,20 +499,11 @@ class SqliteVecManager:
             spans.append((start, len(flat), obs_id, source_uri))
         if not flat:
             return
-        # Per-sub-batch failure isolation: a transient embed error (rate limit,
-        # connection reset) drops only that batch's chunks — a single failure
-        # must not discard the entire ingest.
-        vectors: list[list[float] | None] = [None] * len(flat)
-        for i in range(0, len(flat), 64):
-            try:
-                batch = await asyncio.to_thread(self._embed_fn, flat[i : i + 64])
-                vectors[i : i + 64] = batch
-            except VectorDimMismatchError:
-                raise
-            except Exception as exc:
-                log.warning(
-                    "sqlite_vec_embed_batch_failed", batch=i // 64, error=str(exc)
-                )
+        embed_documents = getattr(self._embed_fn, "embed_documents", None)
+        if callable(embed_documents):
+            vectors = await self._embed_contextual_batches(embed_documents, spans, flat)
+        else:
+            vectors = await self._embed_flat_batches(flat)
         n_failed = sum(1 for v in vectors if v is None)
         if n_failed:
             log.warning("sqlite_vec_embed_partial", dropped=n_failed, total=len(flat))

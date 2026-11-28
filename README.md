@@ -216,6 +216,18 @@ summaries = await list_day_summaries(days=7)
 
 > **Note:** Local model inference (vLLM/CUDA) is an optional extra. Install with `pip install supermem[local]` if you need it. Not included in the default install.
 
+**Contextual embedders.** Embedders are plain callables mapping `list[str]` →
+vectors; any object with that shape can be injected as a custom provider. An
+embedder may additionally expose `embed_documents(docs: list[list[str]])` —
+the optional contextual-embedding seam used by document-aware models
+(Perplexity pplx-embed-context, Voyage-context style). When present, the
+sqlite-vec backend passes chunks grouped by parent document (one inner list
+per vault file, in upsert order) so every chunk is encoded with its document
+context; batching never splits a document across calls. Embedders without
+`embed_documents` are unaffected: they receive the exact same flattened
+`list[str]` batches as always. Query embedding is unchanged — retrieval still
+embeds queries through the plain callable/`query_embed` path.
+
 ---
 
 ## Connector Guide

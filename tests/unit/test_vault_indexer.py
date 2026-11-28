@@ -590,3 +590,145 @@ async def test_index_file_uses_per_file_upsert_not_batch(
     assert len(vector.single_calls) == 1
     _chunks, _obs, source = vector.single_calls[0]
     assert source == "Gamma"
+
+
+# ── Document-grouped contextual embedding through a real vector backend ──────
+
+
+def _multi_sentence(text: str, sentences: int) -> str:
+    return "\n\n".join(f"{text} sentence number {i}." for i in range(sentences))
+
+
+@pytest.fixture
+def sqlite_vec_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("sqlite_vec", reason="sqlite-vec not installed")
+    import supermem.storage.vector_sqlite as vector_sqlite_mod
+
+    monkeypatch.setattr(vector_sqlite_mod, "SUPERMEM_VECTOR", True)
+
+
+class _VaultRecordingContextualEmbedder:
+    """Contextual embedder recording grouped inputs; constant unit vectors."""
+
+    def __init__(self) -> None:
+        self.flat_calls: list[list[str]] = []
+        self.doc_calls: list[list[list[str]]] = []
+
+    def __call__(self, input):  # noqa: A002
+        self.flat_calls.append(list(input))
+        return [[1.0, 0.0, 0.0, 0.0] for _ in input]
+
+    def embed_documents(self, docs):
+        self.doc_calls.append([list(doc) for doc in docs])
+        return [[[1.0, 0.0, 0.0, 0.0] for _ in doc] for doc in docs]
+
+
+class _VaultRecordingFlatEmbedder:
+    """Standard embedder recording exact flat call inputs."""
+
+    def __init__(self) -> None:
+        self.flat_calls: list[list[str]] = []
+
+    def __call__(self, input):  # noqa: A002
+        self.flat_calls.append(list(input))
+        return [[1.0, 0.0, 0.0, 0.0] for _ in input]
+
+
+def _make_sqlite_vector(tmp_path: Path, embedder) -> object:
+    from supermem.storage.vector_sqlite import SqliteVecManager
+
+    mgr = SqliteVecManager(
+        db_path=tmp_path / "vectors.db",
+        embedder=({"provider": "fake", "model": "fake"}, embedder),
+    )
+    mgr.init()
+    return mgr
+
+
+@pytest.mark.asyncio
+async def test_walk_groups_chunks_per_document_for_contextual_embedder(
+    db: DatabaseManager,
+    graph: SqliteGraphStore,
+    vault: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_vec_enabled: None,
+) -> None:
+    """Mixed batch across 2+ vault files: a contextual embedder receives
+    chunks grouped by parent document (one inner list per file), with chunk
+    ordering inside each document preserved."""
+    monkeypatch.setattr(VaultIndexer, "CHUNK_TARGET_CHARS", 60)
+    alpha_text = _multi_sentence("Alpha", 12)
+    beta_text = _multi_sentence("Beta", 12)
+    (vault / "Alpha.md").write_text(f"# Alpha\n\n{alpha_text}")
+    (vault / "Beta.md").write_text(f"# Beta\n\n{beta_text}")
+    emb = _VaultRecordingContextualEmbedder()
+    vector = _make_sqlite_vector(tmp_path, emb)
+    indexer = VaultIndexer(db=db, graph=graph, vector=vector, vault_path=vault)
+
+    count = await indexer.walk()
+
+    assert count == 2
+    # Both files embed in one contextual pass; the flat path is never used.
+    assert emb.flat_calls == []
+    assert len(emb.doc_calls) == 1
+    grouped = emb.doc_calls[0]
+    assert len(grouped) == 2  # one inner chunk list per vault file
+
+    expected_alpha = [
+        c["text"] for c in VaultIndexer._chunk_text(f"# Alpha\n\n{alpha_text}".strip())
+    ]
+    expected_beta = [
+        c["text"] for c in VaultIndexer._chunk_text(f"# Beta\n\n{beta_text}".strip())
+    ]
+    assert len(expected_alpha) > 1 and len(expected_beta) > 1  # multi-chunk files
+    # rglob ordering is unspecified: match documents to files by content.
+    by_first_chunk = {doc[0]: doc for doc in grouped}
+    assert expected_alpha[0] in by_first_chunk
+    assert expected_beta[0] in by_first_chunk
+    assert by_first_chunk[expected_alpha[0]] == expected_alpha
+    assert by_first_chunk[expected_beta[0]] == expected_beta
+    # Every chunk vector actually landed in the store.
+    assert await vector.has_any_vectors()
+
+
+@pytest.mark.asyncio
+async def test_walk_standard_embedder_still_flattens_across_files(
+    db: DatabaseManager,
+    graph: SqliteGraphStore,
+    vault: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_vec_enabled: None,
+) -> None:
+    """Standard embedders see zero behavioral change end-to-end: one flattened
+    embed pass over all vault files' chunks concatenated in item order."""
+    monkeypatch.setattr(VaultIndexer, "CHUNK_TARGET_CHARS", 60)
+    (vault / "Alpha.md").write_text(f"# Alpha\n\n{_multi_sentence('Alpha', 8)}")
+    (vault / "Beta.md").write_text(f"# Beta\n\n{_multi_sentence('Beta', 8)}")
+    emb = _VaultRecordingFlatEmbedder()
+    vector = _make_sqlite_vector(tmp_path, emb)
+    indexer = VaultIndexer(db=db, graph=graph, vector=vector, vault_path=vault)
+
+    count = await indexer.walk()
+
+    assert count == 2
+    # Exactly one embed call for the whole walk (total chunks ≪ 64), input is
+    # the flat per-file concatenation — byte-identical to pre-seam behavior.
+    assert len(emb.flat_calls) == 1
+    flat = emb.flat_calls[0]
+    expected_alpha = [
+        c["text"]
+        for c in VaultIndexer._chunk_text(
+            f"# Alpha\n\n{_multi_sentence('Alpha', 8)}".strip()
+        )
+    ]
+    expected_beta = [
+        c["text"]
+        for c in VaultIndexer._chunk_text(
+            f"# Beta\n\n{_multi_sentence('Beta', 8)}".strip()
+        )
+    ]
+    assert (
+        flat == expected_alpha + expected_beta or flat == expected_beta + expected_alpha
+    )

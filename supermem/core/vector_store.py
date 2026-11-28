@@ -49,6 +49,11 @@ class VectorStore(Protocol):
         Backends with native batching override the per-item behaviour for
         efficiency; simpler backends loop over :meth:`upsert_chunks`. Errors
         for one item must not discard the remaining items.
+
+        Each item's chunk list is exactly one source document: embedders
+        exposing the optional ``embed_documents`` capability receive chunks
+        grouped by this item boundary, so one item must never mix chunks
+        from multiple documents.
         """
         ...
 

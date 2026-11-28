@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Document-grouped contextual embedding seam in the sqlite-vec backend: embedders may expose an optional `embed_documents(docs: list[list[str]])` capability, in which case bulk and single-file ingestion pass chunks grouped by parent document (one inner list per source document, batching never splits a document) so document-aware embedding models can encode each chunk with its document context. Standard embedders without the capability are unaffected — same flattened batches, same call count, no extra embedding passes. No contextual embedder implementation ships yet; this is the plug-in seam only.
 - Advisory retrieval confidence metadata on hybrid search, MCP `supermem_hybrid`, and Worker `/search`: `top_score`, `score_margin`, `lexical_overlap`, and `low_confidence`. The signals are computed once in the hybrid retriever, never filter or re-rank results, and give callers independent evidence for abstention decisions.
 
 ### Changed

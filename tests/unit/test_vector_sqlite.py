@@ -504,6 +504,221 @@ async def test_upsert_many_raises_on_inconsistent_vector_dimensions(
         )
 
 
+# ── Document-grouped contextual embedding seam ───────────────────────────────
+
+
+class RecordingFlatEmbedder(FakeEmbedder):
+    """Standard (non-contextual) embedder recording exact call inputs."""
+
+    def __init__(self, dim: int = DIM) -> None:
+        super().__init__(dim)
+        self.flat_calls: list[list[str]] = []
+
+    def __call__(self, input: Any) -> list[list[float]]:  # noqa: A002
+        self.flat_calls.append(list(input))
+        return super().__call__(input)
+
+
+class RecordingContextualEmbedder(RecordingFlatEmbedder):
+    """Contextual embedder exposing embed_documents and recording groups."""
+
+    def __init__(self, dim: int = DIM) -> None:
+        super().__init__(dim)
+        self.doc_calls: list[list[list[str]]] = []
+
+    def embed_documents(self, docs: list[list[str]]) -> list[list[list[float]]]:
+        self.doc_calls.append([list(doc) for doc in docs])
+        # Token-bag vectors per chunk, computed without tripping flat recording.
+        return [FakeEmbedder.__call__(self, list(doc)) for doc in docs]
+
+
+def make_recording_manager(path: Path, embedder: FakeEmbedder) -> SqliteVecManager:
+    return SqliteVecManager(db_path=path, embedder=(dict(IDENTITY), embedder))
+
+
+@pytest.mark.asyncio
+async def test_contextual_embedder_receives_document_grouped_chunks(
+    enabled: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(vector_sqlite_mod, "SUPERMEM_VECTOR_MAX_DISTANCE", None)
+    emb = RecordingContextualEmbedder()
+    mgr = make_recording_manager(tmp_path / "vectors.db", emb)
+    mgr.init()
+    await mgr.upsert_many(
+        [
+            (["camera one", "sony two"], 1, "a.md"),
+            (["tokyo trip"], 2, "b.md"),
+        ]
+    )
+    # One batch (3 chunks ≤ 64); chunks grouped per document in item order,
+    # chunk order within each document preserved; flat path never invoked.
+    assert emb.flat_calls == []
+    assert emb.doc_calls == [[["camera one", "sony two"], ["tokyo trip"]]]
+    # Vectors land keyed to the right sources and remain searchable.
+    hits = await mgr.search("camera", limit=5)
+    assert hits and hits[0][0] == 1
+    rows = raw_rows(
+        tmp_path / "vectors.db", "SELECT source_uri, text FROM chunks ORDER BY id"
+    )
+    assert rows == [
+        ("a.md", "camera one"),
+        ("a.md", "sony two"),
+        ("b.md", "tokyo trip"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_standard_embedder_flattened_calls_byte_identical(
+    enabled: None, tmp_path: Path
+) -> None:
+    """Zero-overhead proof: a standard embedder (no embed_documents) gets the
+    exact same flattened inputs and call count as the pre-seam implementation —
+    ceil(n/64) calls over consecutive 64-chunk windows of the item-order flat
+    concatenation."""
+    emb = RecordingFlatEmbedder()
+    mgr = make_recording_manager(tmp_path / "vectors.db", emb)
+    mgr.init()
+
+    # Small batch: one flat call with the exact concatenation in item order.
+    await mgr.upsert_many(
+        [
+            (["camera one", "sony two"], 1, "a.md"),
+            (["tokyo trip"], 2, "b.md"),
+        ]
+    )
+    assert emb.flat_calls == [["camera one", "sony two", "tokyo trip"]]
+
+    # Large batch: 3 files × 50 chunks = 130 flat chunks → exactly 3 calls of
+    # 64 + 64 + 2 with window-exact contents; chunk boundaries ignore items.
+    emb.flat_calls.clear()
+    big_items = [
+        ([f"camera c{i}" for i in range(50)], 10, "f1.md"),
+        ([f"sony c{i}" for i in range(50)], 11, "f2.md"),
+        ([f"trip c{i}" for i in range(30)], 12, "f3.md"),
+    ]
+    await mgr.upsert_many(big_items)
+    expected_flat = [c for chunks, _o, _s in big_items for c in chunks]
+    assert len(emb.flat_calls) == 3
+    assert emb.flat_calls[0] == expected_flat[:64]
+    assert emb.flat_calls[1] == expected_flat[64:128]
+    assert emb.flat_calls[2] == expected_flat[128:]
+    assert [len(c) for c in emb.flat_calls] == [64, 64, 2]
+
+    # upsert_chunks likewise unchanged: a single flat call with list(chunks).
+    emb.flat_calls.clear()
+    await mgr.upsert_chunks(["x1", "x2"], obs_id=99, source_uri="x.md")
+    assert emb.flat_calls == [["x1", "x2"]]
+
+
+@pytest.mark.asyncio
+async def test_contextual_batching_never_splits_documents(
+    enabled: None, tmp_path: Path
+) -> None:
+    emb = RecordingContextualEmbedder()
+    mgr = make_recording_manager(tmp_path / "vectors.db", emb)
+    mgr.init()
+    doc_full = [f"camera f{i}" for i in range(64)]  # exactly fills one batch
+    doc_over = [f"sony o{i}" for i in range(70)]  # over-large single document
+    await mgr.upsert_many(
+        [
+            (doc_full, 1, "full.md"),
+            (["tokyo tail"], 2, "tail.md"),
+            (doc_over, 3, "over.md"),
+        ]
+    )
+    # doc_full exactly fills the 64-chunk budget, so "tokyo tail" cannot share
+    # its batch; tail+over (1+70) also exceeds the budget; the 70-chunk
+    # document is never split — it forms its own batch.
+    assert emb.flat_calls == []
+    assert emb.doc_calls == [[doc_full], [["tokyo tail"]], [doc_over]]
+
+
+@pytest.mark.asyncio
+async def test_contextual_edge_cases_empty_single_and_skipped_items(
+    enabled: None, tmp_path: Path
+) -> None:
+    emb = RecordingContextualEmbedder()
+    mgr = make_recording_manager(tmp_path / "vectors.db", emb)
+    mgr.init()
+
+    # Empty items list: no embedding work at all.
+    await mgr.upsert_many([])
+    assert emb.doc_calls == [] and emb.flat_calls == []
+
+    # Items with empty chunk lists never reach the embedder as empty docs.
+    await mgr.upsert_many([([], 1, "empty.md"), (["camera only"], 2, "x.md")])
+    assert emb.doc_calls == [[["camera only"]]]
+
+    # Single document, single chunk.
+    emb.doc_calls.clear()
+    await mgr.upsert_many([(["solo chunk"], 3, "solo.md")])
+    assert emb.doc_calls == [[["solo chunk"]]]
+    rows = raw_rows(
+        tmp_path / "vectors.db", "SELECT source_uri, text FROM chunks ORDER BY id"
+    )
+    assert ("x.md", "camera only") in rows
+    assert ("solo.md", "solo chunk") in rows
+    assert all(src != "empty.md" for src, _t in rows)
+
+
+@pytest.mark.asyncio
+async def test_contextual_misaligned_shape_drops_batch_without_raising(
+    enabled: None, tmp_path: Path
+) -> None:
+    class MisalignedEmbedder(RecordingContextualEmbedder):
+        def embed_documents(self, docs: list[list[str]]) -> list[list[list[float]]]:
+            # Drops one document's vectors: shape no longer matches input.
+            return super().embed_documents(docs)[:-1]
+
+    emb = MisalignedEmbedder()
+    mgr = make_recording_manager(tmp_path / "vectors.db", emb)
+    mgr.init()
+    await mgr.upsert_many([(["camera data"], 1, "a.md")])  # must not raise
+    # The whole batch is dropped, so the first write never happens at all.
+    assert not await mgr.has_any_vectors()
+
+
+@pytest.mark.asyncio
+async def test_contextual_failed_batch_isolates_other_documents(
+    enabled: None, tmp_path: Path
+) -> None:
+    class FlakyContextualEmbedder(RecordingContextualEmbedder):
+        def embed_documents(self, docs: list[list[str]]) -> list[list[list[float]]]:
+            if any(any("doomed" in chunk for chunk in doc) for doc in docs):
+                raise ConnectionError("simulated transient embed failure")
+            return super().embed_documents(docs)
+
+    emb = FlakyContextualEmbedder()
+    mgr = make_recording_manager(tmp_path / "vectors.db", emb)
+    mgr.init()
+    # Force separate batches: first doc fills the 64-chunk budget alone.
+    await mgr.upsert_many(
+        [
+            ([f"camera c{i}" for i in range(64)], 1, "ok.md"),
+            (["doomed chunk"], 2, "bad.md"),
+        ]
+    )
+    rows = raw_rows(tmp_path / "vectors.db", "SELECT source_uri FROM chunks")
+    assert {r[0] for r in rows} == {"ok.md"}
+
+
+@pytest.mark.asyncio
+async def test_upsert_chunks_routes_single_document_through_embed_documents(
+    enabled: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(vector_sqlite_mod, "SUPERMEM_VECTOR_MAX_DISTANCE", None)
+    emb = RecordingContextualEmbedder()
+    mgr = make_recording_manager(tmp_path / "vectors.db", emb)
+    mgr.init()
+    await mgr.upsert_chunks(["camera alpha", "sony beta"], obs_id=7, source_uri="w.md")
+    # The file-watcher/connector path encodes with the same document context
+    # as bulk ingestion: one embed_documents call, flat path never invoked.
+    assert emb.flat_calls == []
+    assert emb.doc_calls == [[["camera alpha", "sony beta"]]]
+    hits = await mgr.search("camera", limit=3)
+    assert hits and hits[0][0] == 7
+
+
 # ── Graceful degradation ─────────────────────────────────────────────────────
 
 
