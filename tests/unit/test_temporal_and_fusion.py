@@ -82,6 +82,38 @@ def test_duration_questions_do_not_open_time_channel(query: str) -> None:
     assert parse_time_window(query, now=NOW) is None
 
 
+def test_parse_time_window_longmemeval_count_within_last_month() -> None:
+    start, end = parse_time_window(
+        "How many plants did I acquire in the last month?", now=NOW
+    )  # type: ignore[misc]
+    assert end == NOW
+    assert end - start == 30 * 86400
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "How many days did I spend on camping trips in the United States this year?",
+        "How much total money have I spent on bike-related expenses since the start of the year?",
+    ],
+)
+def test_parse_time_window_longmemeval_count_within_current_year(query: str) -> None:
+    start, end = parse_time_window(query, now=NOW)  # type: ignore[misc]
+    assert start == ts(2024, 1, 1, 0)
+    assert end == NOW
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "How many months have passed since I last visited a museum?",
+        "How many days passed between my visit to MoMA and the Met?",
+    ],
+)
+def test_elapsed_duration_questions_remain_guarded(query: str) -> None:
+    assert parse_time_window(query, now=NOW) is None
+
+
 def test_score_interpolate_tiny_bm25_does_not_overpower_vector() -> None:
     ranked = score_interpolate([(1, 1e-5)], [(2, 0.9)])
     assert ranked[0] == 2

@@ -17,7 +17,8 @@ if TYPE_CHECKING:
 log = get_logger(__name__)
 
 _DURATION_RE = re.compile(
-    r"\bhow\s+(?:many|long)\b.*\b(?:ago|days?|weeks?|months?|years?)\b"
+    r"\bhow\s+many\s+(?:days?|weeks?|months?|years?)\s+"
+    r"(?:ago|since|have\s+passed|passed|between)\b"
     r"|\bhow\s+long\s+(?:ago|has|have|since)\b",
     re.IGNORECASE,
 )
@@ -62,6 +63,8 @@ def parse_time_window(
     month_start = _utc(ref.year, ref.month, 1)
     if re.search(r"\bthis month\b", lowered):
         return emit(month_start, ref)
+    if re.search(r"\bin\s+the\s+(?:last|past)\s+month\b", lowered):
+        return emit(ref - timedelta(days=30), ref)
     if re.search(r"\blast month\b", lowered):
         if ref.month == 1:
             previous = _utc(ref.year - 1, 12, 1)
@@ -69,6 +72,11 @@ def parse_time_window(
             previous = _utc(ref.year, ref.month - 1, 1)
         return emit(previous, month_start)
 
+    if re.search(
+        r"\b(?:this\s+year|since\s+the\s+(?:start|beginning)\s+of\s+(?:the|this)\s+year)\b",
+        lowered,
+    ):
+        return emit(_utc(ref.year, 1, 1), ref)
     if re.search(r"\blast year\b", lowered):
         return emit(_utc(ref.year - 1, 1, 1), _utc(ref.year, 1, 1))
 

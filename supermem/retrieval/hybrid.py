@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from supermem.config import SUPERMEM_MAX_RETRIEVAL_TIER, fusion_mode_from_env
 from supermem.core.retriever import RetrievalResult
@@ -52,6 +52,13 @@ FUSION_MODES: tuple[str, ...] = ("rrf", "score_interp")
 _TIER_NAMES = {1: "fts", 2: "graph", 3: "vector"}
 _TIER_NUMBERS = {name: num for num, name in _TIER_NAMES.items()}
 _TIER_NUMBERS["time"] = 1
+
+
+class _LifecycleKwargs(TypedDict):
+    as_of: float | None
+    valid_at: float | None
+    min_confidence: float | None
+    max_sensitivity: str | None
 
 
 def rrf_fuse(*ranked_lists: list[int]) -> list[int]:
@@ -164,6 +171,69 @@ class HybridRetriever:
         enable_time_channel: bool = True,
     ) -> RetrievalResult:
         """Search tiers 1–3 with explicit channel selection and fusion."""
+        resolved_fusion = self._validate_search_inputs(
+            search_mode, fusion, max_sensitivity
+        )
+
+        tier_limit = min(tier_limit, SUPERMEM_MAX_RETRIEVAL_TIER)
+        t0 = time.monotonic() * 1000
+        leg_limit = max(limit * 3, 30)
+        lifecycle: _LifecycleKwargs = {
+            "as_of": as_of,
+            "valid_at": valid_at,
+            "min_confidence": min_confidence,
+            "max_sensitivity": max_sensitivity,
+        }
+
+        r1, r3 = await self._dispatch_content_tiers(
+            query, search_mode, tier_limit, leg_limit, **lifecycle
+        )
+        r1_ids = list(r1.obs_ids)
+        r3_ids = list(r3.obs_ids)
+        time_scored, time_window = await self._collect_time_channel(
+            query,
+            search_mode,
+            leg_limit,
+            set(r1_ids).union(r3_ids),
+            enable_time_channel,
+            **lifecycle,
+        )
+        fused_ids = self._fuse_candidates(
+            resolved_fusion,
+            _scored_pairs(r1),
+            _scored_pairs(r3),
+            r1_ids,
+            r3_ids,
+            time_scored,
+        )
+        fused_ids = await self._active_ids(fused_ids, **lifecycle)
+        fused_ids, rerank_applied = await self._rerank_fused(query, fused_ids)
+        fused_ids, graph_added = await self._enrich_with_graph(
+            fused_ids, search_mode, tier_limit, limit, **lifecycle
+        )
+
+        final_ids = fused_ids[:limit]
+        contributing, highest_tier = self._attribute_tiers(
+            final_ids, r1_ids, r3_ids, time_scored, graph_added, rerank_applied
+        )
+        metadata: dict[str, Any] = {}
+        if time_window is not None:
+            metadata["time_window"] = [time_window[0], time_window[1]]
+        return self._build(
+            final_ids,
+            highest_tier,
+            t0,
+            tiers=contributing,
+            search_mode=search_mode,
+            fusion=resolved_fusion,
+            extra_metadata=metadata,
+        )
+
+    @staticmethod
+    def _validate_search_inputs(
+        search_mode: str, fusion: str | None, max_sensitivity: str | None
+    ) -> str:
+        """Validate channel, fusion, and sensitivity inputs."""
         if search_mode not in SEARCH_MODES:
             raise ValueError(f"Unknown search_mode: {search_mode!r}")
         resolved_fusion = (
@@ -173,13 +243,22 @@ class HybridRetriever:
             raise ValueError(f"Unknown fusion mode: {resolved_fusion!r}")
         if max_sensitivity is not None:
             allowed_sensitivities(max_sensitivity)
+        return resolved_fusion
 
-        tier_limit = min(tier_limit, SUPERMEM_MAX_RETRIEVAL_TIER)
-        t0 = time.monotonic() * 1000
-        leg_limit = max(limit * 3, 30)
+    async def _dispatch_content_tiers(
+        self,
+        query: str,
+        search_mode: str,
+        tier_limit: int,
+        leg_limit: int,
+        as_of: float | None,
+        valid_at: float | None,
+        min_confidence: float | None,
+        max_sensitivity: str | None,
+    ) -> tuple[RetrievalResult, RetrievalResult]:
+        """Run the selected FTS and vector legs concurrently."""
         run_fts = search_mode in ("hybrid", "fts_only", "fts_vector")
         run_vector = search_mode in ("hybrid", "vector_only", "fts_vector")
-
         tasks = []
         channels: list[str] = []
         if run_fts:
@@ -230,95 +309,124 @@ class HybridRetriever:
                 r1 = result
             elif channel == "vector":
                 r3 = result
+        return r1, r3
 
-        r1_ids = list(r1.obs_ids)
-        r3_ids = list(r3.obs_ids)
-        fts_scored = _scored_pairs(r1)
-        vec_scored = _scored_pairs(r3)
-
-        # ── Explicit temporal-window channel ─────────────────────────────────
-        # A named window is evidence narrowing, not recency decay. It boosts
-        # content-relevant rows inside the window; pure window rows surface only
-        # when both content channels are empty, avoiding unrelated-week noise.
+    async def _collect_time_channel(
+        self,
+        query: str,
+        search_mode: str,
+        leg_limit: int,
+        content_ids: set[int],
+        enable_time_channel: bool,
+        as_of: float | None,
+        valid_at: float | None,
+        min_confidence: float | None,
+        max_sensitivity: str | None,
+    ) -> tuple[list[tuple[int, float]], tuple[float, float] | None]:
+        """Collect bounded observed-time evidence for an explicit window."""
         time_scored: list[tuple[int, float]] = []
         time_window: tuple[float, float] | None = None
-        if enable_time_channel and search_mode in ("hybrid", "fts_vector"):
-            temporal_result = await self._temporal.search(
-                query,
-                limit=leg_limit,
-                as_of=as_of,
-                valid_at=valid_at,
-                min_confidence=min_confidence,
-                max_sensitivity=max_sensitivity,
-            )
-            raw_window = temporal_result.metadata.get("time_window")
-            if raw_window is not None:
-                time_window = (float(raw_window[0]), float(raw_window[1]))
-                window_ids = list(temporal_result.obs_ids)
-                content_ids = set(r1_ids).union(r3_ids)
-                if content_ids:
-                    time_scored = [
-                        (oid, 1.0) for oid in window_ids if oid in content_ids
-                    ]
-                else:
-                    time_scored = [(oid, 0.5) for oid in window_ids]
+        if not (enable_time_channel and search_mode in ("hybrid", "fts_vector")):
+            return time_scored, time_window
 
-        if resolved_fusion == "score_interp":
-            fused_ids = score_interpolate(
-                fts_scored,
-                vec_scored,
-                time_scored=time_scored or None,
-            )
-        else:
-            ranked_lists = [r1_ids, r3_ids]
-            if time_scored:
-                ranked_lists.append([oid for oid, _score in time_scored])
-            fused_ids = rrf_fuse(*ranked_lists)
-
-        # ── Lifecycle authority filter AFTER fusion ──────────────────────────
-        fused_ids = await self._active_ids(
-            fused_ids,
+        temporal_result = await self._temporal.search(
+            query,
+            limit=leg_limit,
             as_of=as_of,
             valid_at=valid_at,
             min_confidence=min_confidence,
             max_sensitivity=max_sensitivity,
         )
+        raw_window = temporal_result.metadata.get("time_window")
+        if raw_window is None:
+            return time_scored, time_window
 
-        fused_ids, rerank_applied = await self._rerank_fused(query, fused_ids)
+        time_window = (float(raw_window[0]), float(raw_window[1]))
+        window_ids = list(temporal_result.obs_ids)
+        if content_ids:
+            time_scored = [(oid, 1.0) for oid in window_ids if oid in content_ids]
+        else:
+            time_scored = [(oid, 0.5) for oid in window_ids]
+        return time_scored, time_window
 
-        # ── Graph enrichment (Tier 2): entity expansion from fused seeds ─────
+    @staticmethod
+    def _fuse_candidates(
+        resolved_fusion: str,
+        fts_scored: list[tuple[int, float]],
+        vec_scored: list[tuple[int, float]],
+        r1_ids: list[int],
+        r3_ids: list[int],
+        time_scored: list[tuple[int, float]],
+    ) -> list[int]:
+        """Dispatch calibrated interpolation or reciprocal-rank fusion."""
+        if resolved_fusion == "score_interp":
+            return score_interpolate(
+                fts_scored,
+                vec_scored,
+                time_scored=time_scored or None,
+            )
+        ranked_lists = [r1_ids, r3_ids]
+        if time_scored:
+            ranked_lists.append([oid for oid, _score in time_scored])
+        return rrf_fuse(*ranked_lists)
+
+    async def _enrich_with_graph(
+        self,
+        fused_ids: list[int],
+        search_mode: str,
+        tier_limit: int,
+        limit: int,
+        as_of: float | None,
+        valid_at: float | None,
+        min_confidence: float | None,
+        max_sensitivity: str | None,
+    ) -> tuple[list[int], list[int]]:
+        """Expand fused seeds through Tier 2 within remaining result capacity."""
         graph_added: list[int] = []
         remaining = limit - len(fused_ids)
-        if (
+        if not (
             search_mode == "hybrid"
             and tier_limit >= 2
             and self._graph_retriever.available
             and remaining > 0
             and fused_ids
         ):
-            r2 = await self._graph_retriever.expand_from(
-                seed_obs_ids=fused_ids,
-                exclude_ids=set(fused_ids),
-                limit=remaining,
-            )
-            if r2.obs_ids:
-                enriched = await self._active_ids(
-                    r2.obs_ids,
-                    as_of=as_of,
-                    valid_at=valid_at,
-                    min_confidence=min_confidence,
-                    max_sensitivity=max_sensitivity,
-                )
-                seen = set(fused_ids)
-                for obs_id in enriched:
-                    if obs_id in seen or obs_id in graph_added:
-                        continue
-                    graph_added.append(obs_id)
-                    if len(graph_added) >= remaining:
-                        break
-                fused_ids += graph_added
+            return fused_ids, graph_added
 
-        final_ids = fused_ids[:limit]
+        r2 = await self._graph_retriever.expand_from(
+            seed_obs_ids=fused_ids,
+            exclude_ids=set(fused_ids),
+            limit=remaining,
+        )
+        if not r2.obs_ids:
+            return fused_ids, graph_added
+
+        enriched = await self._active_ids(
+            r2.obs_ids,
+            as_of=as_of,
+            valid_at=valid_at,
+            min_confidence=min_confidence,
+            max_sensitivity=max_sensitivity,
+        )
+        seen = set(fused_ids)
+        for obs_id in enriched:
+            if obs_id in seen or obs_id in graph_added:
+                continue
+            graph_added.append(obs_id)
+            if len(graph_added) >= remaining:
+                break
+        return fused_ids + graph_added, graph_added
+
+    @staticmethod
+    def _attribute_tiers(
+        final_ids: list[int],
+        r1_ids: list[int],
+        r3_ids: list[int],
+        time_scored: list[tuple[int, float]],
+        graph_added: list[int],
+        rerank_applied: bool,
+    ) -> tuple[list[str], int]:
+        """Attribute final results to the channels that actually contributed."""
         final_set = set(final_ids)
         contributing: list[str] = []
         if final_set.intersection(r1_ids):
@@ -331,23 +439,11 @@ class HybridRetriever:
             contributing.append("graph")
         if rerank_applied and final_ids:
             contributing.append("rerank")
-
         highest_tier = max(
             (_TIER_NUMBERS[name] for name in contributing if name in _TIER_NUMBERS),
             default=0,
         )
-        metadata: dict[str, Any] = {}
-        if time_window is not None:
-            metadata["time_window"] = [time_window[0], time_window[1]]
-        return self._build(
-            final_ids,
-            highest_tier,
-            t0,
-            tiers=contributing,
-            search_mode=search_mode,
-            fusion=resolved_fusion,
-            extra_metadata=metadata,
-        )
+        return contributing, highest_tier
 
     # ── Convenience pass-throughs ─────────────────────────────────────────────
 

@@ -78,6 +78,10 @@ def identity_matches(
 # ── Embedding providers ──────────────────────────────────────────────────────
 
 
+def _to_float_list(vec: Any) -> list[float]:
+    return vec.tolist() if hasattr(vec, "tolist") else [float(x) for x in vec]
+
+
 class FastembedEmbeddingFunction:
     """Adapter exposing fastembed's TextEmbedding via the shared
     embedding-function protocol: callable taking documents, returning
@@ -88,7 +92,7 @@ class FastembedEmbeddingFunction:
 
     def __call__(self, input: Any) -> list[list[float]]:  # noqa: A002
         docs = list(input)
-        return [[float(x) for x in vec] for vec in self._model.embed(docs)]
+        return [_to_float_list(vec) for vec in self._model.embed(docs)]
 
     def query_embed(self, input: Any) -> list[list[float]]:  # noqa: A002
         """Query-side embedding for asymmetric retrieval.
@@ -103,7 +107,7 @@ class FastembedEmbeddingFunction:
         queries = list(input)
         embed_query = getattr(self._model, "query_embed", None)
         if callable(embed_query):
-            return [[float(x) for x in vec] for vec in embed_query(queries)]
+            return [_to_float_list(vec) for vec in embed_query(queries)]
         return self(queries)
 
 
@@ -193,7 +197,8 @@ def probe_embedding_dim(model: Any) -> int | None:
         except Exception:
             pass
     try:
-        return len(next(iter(model.embed([""])))[0])
+        first = next(iter(model.embed([""])), None)
+        return len(first) if first is not None else None
     except Exception:
         return None
 

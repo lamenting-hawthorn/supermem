@@ -268,8 +268,9 @@ class SqliteVecManager:
         self._stored_dim = dim
         log.info("sqlite_vec_store_created", path=str(self._path), dim=dim)
 
-    def _write_sync(
-        self,
+    @staticmethod
+    def _replace_source_rows(
+        conn: sqlite3.Connection,
         chunks: list[str],
         vectors: list[list[float]],
         obs_id: int | None,
@@ -277,45 +278,62 @@ class SqliteVecManager:
     ) -> None:
         import sqlite_vec
 
-        dim = len(vectors[0])
-        if any(len(v) != dim for v in vectors):
-            raise VectorDimMismatchError("inconsistent vector dims within batch")
+        if source_uri is not None:
+            old_ids = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT vec_rowid FROM chunks WHERE source_uri=?",
+                    (source_uri,),
+                )
+            ]
+            conn.executemany(
+                "DELETE FROM vec_chunks WHERE rowid=?",
+                [(vid,) for vid in old_ids],
+            )
+            conn.execute("DELETE FROM chunks WHERE source_uri=?", (source_uri,))
+        for i, (text, vec) in enumerate(zip(chunks, vectors)):
+            cur = conn.execute(
+                "INSERT INTO vec_chunks(source_uri, obs_id, chunk_index,"
+                " embedding) VALUES (?, ?, ?, ?)",
+                (
+                    source_uri,
+                    obs_id,
+                    i,
+                    sqlite_vec.serialize_float32(vec),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO chunks(source_uri, obs_id, chunk_index, text,"
+                " vec_rowid) VALUES (?, ?, ?, ?, ?)",
+                (source_uri, obs_id, i, text, cur.lastrowid),
+            )
+
+    def _write_batch_sync(
+        self,
+        batch: list[tuple[list[str], list[list[float]], int | None, str | None]],
+    ) -> None:
+        first_dim = len(batch[0][1][0])
+        for _chunks, vectors, _obs_id, _source_uri in batch:
+            if any(len(vector) != first_dim for vector in vectors):
+                raise VectorDimMismatchError("inconsistent vector dims within batch")
         with self._lock, self._connection() as conn:
             try:
-                self._ensure_schema(conn, dim)
-                if source_uri is not None:
-                    old_ids = [
-                        r[0]
-                        for r in conn.execute(
-                            "SELECT vec_rowid FROM chunks WHERE source_uri=?",
-                            (source_uri,),
-                        )
-                    ]
-                    conn.executemany(
-                        "DELETE FROM vec_chunks WHERE rowid=?",
-                        [(vid,) for vid in old_ids],
-                    )
-                    conn.execute("DELETE FROM chunks WHERE source_uri=?", (source_uri,))
-                for i, (text, vec) in enumerate(zip(chunks, vectors)):
-                    cur = conn.execute(
-                        "INSERT INTO vec_chunks(source_uri, obs_id, chunk_index,"
-                        " embedding) VALUES (?, ?, ?, ?)",
-                        (
-                            source_uri,
-                            obs_id,
-                            i,
-                            sqlite_vec.serialize_float32(vec),
-                        ),
-                    )
-                    conn.execute(
-                        "INSERT INTO chunks(source_uri, obs_id, chunk_index, text,"
-                        " vec_rowid) VALUES (?, ?, ?, ?, ?)",
-                        (source_uri, obs_id, i, text, cur.lastrowid),
-                    )
+                self._ensure_schema(conn, first_dim)
+                for chunks, vectors, obs_id, source_uri in batch:
+                    self._replace_source_rows(conn, chunks, vectors, obs_id, source_uri)
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
+
+    def _write_sync(
+        self,
+        chunks: list[str],
+        vectors: list[list[float]],
+        obs_id: int | None,
+        source_uri: str | None,
+    ) -> None:
+        self._write_batch_sync([(chunks, vectors, obs_id, source_uri)])
 
     # ── Public API (mirrors ChromaManager) ───────────────────────────────────
 
@@ -358,8 +376,8 @@ class SqliteVecManager:
 
         ``items`` are ``(chunks, obs_id, source_uri)`` triples. Embeds the
         flattened chunk list in batches so bulk indexing amortizes model
-        forward-pass setup instead of paying per-file call overhead; writes
-        stay per-source so re-upsert replacement semantics are unchanged.
+        forward-pass setup instead of paying per-file call overhead; per-source
+        replacement then runs inside one SQLite transaction.
         """
         if not self.available:
             return
@@ -391,22 +409,29 @@ class SqliteVecManager:
         n_failed = sum(1 for v in vectors if v is None)
         if n_failed:
             log.warning("sqlite_vec_embed_partial", dropped=n_failed, total=len(flat))
+        ready_batch: list[
+            tuple[list[str], list[list[float]], int | None, str | None]
+        ] = []
         for start, end, obs_id, source_uri in spans:
             sub = vectors[start:end]
             if not sub or any(v is None for v in sub):
                 continue  # span touched a failed batch — skip, don't write
-            try:
-                await asyncio.to_thread(
-                    self._write_sync,
+            ready_batch.append(
+                (
                     flat[start:end],
                     [v for v in sub if v is not None],
                     obs_id,
                     source_uri,
                 )
-            except VectorDimMismatchError:
-                raise
-            except Exception as exc:
-                log.warning("sqlite_vec_upsert_many_failed", error=str(exc))
+            )
+        if not ready_batch:
+            return
+        try:
+            await asyncio.to_thread(self._write_batch_sync, ready_batch)
+        except VectorDimMismatchError:
+            raise
+        except Exception as exc:
+            log.warning("sqlite_vec_upsert_many_failed", error=str(exc))
 
     async def search(
         self,

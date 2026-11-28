@@ -313,6 +313,79 @@ def test_init_reads_stored_identity_before_writes(
     assert second.embedding_identity() == {**IDENTITY, "dim": DIM}
 
 
+def test_probe_embedding_dim_accepts_one_dimensional_embed_output() -> None:
+    from supermem.storage.embedding import probe_embedding_dim
+
+    class OneDimensionalEmbedModel:
+        def embed(self, input: Any) -> list[list[float]]:  # noqa: A002
+            return [[0.1, 0.2, 0.3, 0.4]]
+
+    assert probe_embedding_dim(OneDimensionalEmbedModel()) == 4
+
+
+@pytest.mark.asyncio
+async def test_upsert_many_uses_one_write_connection_and_replaces_sources(
+    enabled: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "vectors.db"
+    mgr = make_manager(db)
+    mgr.init()
+    await mgr.upsert_chunks(["camera old"], obs_id=1, source_uri="replace.md")
+
+    connections = 0
+    original_new_connection = mgr._new_connection
+
+    def counted_new_connection() -> sqlite3.Connection:
+        nonlocal connections
+        connections += 1
+        return original_new_connection()
+
+    monkeypatch.setattr(mgr, "_new_connection", counted_new_connection)
+    await mgr.upsert_many(
+        [
+            (["camera replacement"], 1, "replace.md"),
+            (["sony"], 2, "sony.md"),
+            (["trip"], 3, "trip.md"),
+            (["tokyo"], 4, "tokyo.md"),
+            (["camera sony"], 5, "camera-sony.md"),
+        ]
+    )
+
+    assert connections == 1
+    rows = raw_rows(
+        db, "SELECT source_uri, obs_id, text FROM chunks ORDER BY source_uri"
+    )
+    assert rows == [
+        ("camera-sony.md", 5, "camera sony"),
+        ("replace.md", 1, "camera replacement"),
+        ("sony.md", 2, "sony"),
+        ("tokyo.md", 4, "tokyo"),
+        ("trip.md", 3, "trip"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_upsert_many_raises_on_inconsistent_vector_dimensions(
+    enabled: None, tmp_path: Path
+) -> None:
+    class InconsistentEmbedder:
+        def __call__(self, input: Any) -> list[list[float]]:  # noqa: A002
+            return [
+                [1.0, 0.0] if "bad" in doc else [1.0, 0.0, 0.0, 0.0] for doc in input
+            ]
+
+    mgr = make_manager(tmp_path / "vectors.db")
+    mgr.init()
+    mgr._embed_fn = InconsistentEmbedder()
+    with pytest.raises(VectorDimMismatchError):
+        await mgr.upsert_many(
+            [
+                (["camera"], 1, "good.md"),
+                (["bad vector"], 2, "bad.md"),
+            ]
+        )
+
+
 # ── Graceful degradation ─────────────────────────────────────────────────────
 
 
