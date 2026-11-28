@@ -237,8 +237,8 @@ async def test_hybrid_applies_fake_reranker_when_enabled(
 
     result = await retriever.search("rrf rerank", tier_limit=3)
 
-    # Fused order [c, a, b, d] → stub reverses → [d, b, a, c].
-    assert result.obs_ids == [d, b, a, c]
+    # Fused order (score_interp default) [c, d, a, b] → stub reverses → [b, a, d, c].
+    assert result.obs_ids == [b, a, d, c]
     assert result.metadata["tiers"] == ["fts", "vector", "rerank"]
     assert result.source_tier == 3
     assert len(result.obs_ids) == len(set(result.obs_ids))

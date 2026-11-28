@@ -329,6 +329,10 @@ def test_fusion_mode_from_env_normalizes_and_validates(
 ) -> None:
     from supermem.config import fusion_mode_from_env
 
+    monkeypatch.delenv("SUPERMEM_FUSION_MODE", raising=False)
+    assert fusion_mode_from_env() == "score_interp"
+    monkeypatch.setenv("SUPERMEM_FUSION_MODE", " RRF ")
+    assert fusion_mode_from_env() == "rrf"
     monkeypatch.setenv("SUPERMEM_FUSION_MODE", " SCORE_INTERP ")
     assert fusion_mode_from_env() == "score_interp"
     monkeypatch.setenv("SUPERMEM_FUSION_MODE", "bogus")
