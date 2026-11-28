@@ -12,10 +12,7 @@ from supermem.composition import MemoryStores, open_memory_stores
 
 @pytest_asyncio.fixture
 async def stores(tmp_path: Path) -> MemoryStores:
-    s = await open_memory_stores(
-        db_path=tmp_path / "comp.db",
-        graph_path=tmp_path / "graph" / "g.kz",
-    )
+    s = await open_memory_stores(db_path=tmp_path / "comp.db")
     yield s
     await s.close()
 

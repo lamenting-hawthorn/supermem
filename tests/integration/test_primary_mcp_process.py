@@ -49,7 +49,6 @@ def _child_env(
         "PYTHONPATH": str(REPO_ROOT),
         "SUPERMEM_DB_PATH": str(tmp_path / "supermem.db"),
         "SUPERMEM_VAULT_PATH": str(vault),
-        "SUPERMEM_KUZU_PATH": str(tmp_path / "kuzu"),
         "SUPERMEM_CHROMA_PATH": str(tmp_path / "chroma"),
         "SUPERMEM_VECTOR": "false",
         "SUPERMEM_LLM_PROVIDER": "disabled",

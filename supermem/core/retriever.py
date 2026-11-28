@@ -15,7 +15,7 @@ class RetrievalResult:
     """Observation IDs found by this tier."""
 
     source_tier: int = 0
-    """Which tier answered: 1=FTS5, 2=Kuzu graph, 3=ChromaDB, 4=Agent."""
+    """Which tier answered: 1=FTS5, 2=entity graph, 3=vector, 4=Agent."""
 
     latency_ms: float = 0.0
     """Wall-clock time for this tier's search, in milliseconds."""

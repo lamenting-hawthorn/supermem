@@ -96,6 +96,14 @@ CREATE TABLE IF NOT EXISTS entity_metadata (
     wikilink_count  INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS entity_edges (
+    src TEXT NOT NULL,
+    dst TEXT NOT NULL,
+    anchor TEXT,
+    PRIMARY KEY (src, dst)
+);
+CREATE INDEX IF NOT EXISTS idx_entity_edges_src ON entity_edges(src);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS content_fts USING fts5(
     content,
     obs_id UNINDEXED,
@@ -136,6 +144,11 @@ class DatabaseManager:
             conn = await aiosqlite.connect(self._path)
             self._conn = conn
             conn.row_factory = aiosqlite.Row
+            async with conn.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'entity_edges'"
+            ) as cur:
+                entity_edges_existed = (await cur.fetchone()) is not None
             await conn.executescript(_SCHEMA)
             migration_ddls = {
                 "expires_at": "ALTER TABLE observations ADD COLUMN expires_at REAL",
@@ -161,6 +174,14 @@ class DatabaseManager:
                 "CREATE INDEX IF NOT EXISTS idx_observations_slot_key "
                 "ON observations(slot_key)"
             )
+            if not entity_edges_existed:
+                async with conn.execute("SELECT COUNT(*) FROM entity_metadata") as cur:
+                    row = await cur.fetchone()
+                if row and row[0]:
+                    # entity_edges is derived state. On upgrade, force the next vault
+                    # walk to re-extract wikilinks instead of dirty-skipping files.
+                    await conn.execute("UPDATE entity_metadata SET last_indexed = -1.0")
+                    log.info("entity_edges_schema_added", reindex_required=True)
             await conn.commit()
             # Purge expired observations on startup (lazy cleanup)
             await self._purge_expired()
@@ -169,6 +190,11 @@ class DatabaseManager:
             raise
         except Exception as exc:
             raise StorageError(f"Failed to initialise database: {exc}") from exc
+
+    @property
+    def initialized(self) -> bool:
+        """Whether the database connection has been opened."""
+        return self._conn is not None
 
     @staticmethod
     def _active_clause(alias: str = "observations") -> str:
@@ -1238,6 +1264,108 @@ class DatabaseManager:
         except Exception as exc:
             raise StorageError(f"upsert_entity failed: {exc}") from exc
 
+    async def upsert_entity_edge(
+        self, src: str, dst: str, anchor: str | None = None
+    ) -> None:
+        """Insert or update a directed edge between two entity names."""
+        conn = await self._ensure_init()
+        try:
+            await conn.execute(
+                """INSERT INTO entity_edges (src, dst, anchor)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT (src, dst) DO UPDATE SET
+                       anchor = excluded.anchor""",
+                (src, dst, anchor),
+            )
+            await conn.commit()
+        except Exception as exc:
+            raise StorageError(f"upsert_entity_edge failed: {exc}") from exc
+
+    async def replace_entity_edges(
+        self, src: str, edges: list[tuple[str, str | None]]
+    ) -> None:
+        """Atomically replace all outgoing edges for an entity.
+
+        ``edges`` contains ``(dst, anchor)`` tuples. The delete and inserts share
+        one IMMEDIATE transaction so a failed write cannot leave partial edges.
+        """
+        conn = await self._ensure_init()
+        await self._write_lock.acquire()
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            await conn.execute("DELETE FROM entity_edges WHERE src = ?", (src,))
+            for dst, anchor in edges:
+                await conn.execute(
+                    """INSERT INTO entity_edges (src, dst, anchor)
+                       VALUES (?, ?, ?)
+                       ON CONFLICT (src, dst) DO UPDATE SET
+                           anchor = excluded.anchor""",
+                    (src, dst, anchor),
+                )
+            await conn.commit()
+        except Exception as exc:
+            await conn.rollback()
+            raise StorageError(f"replace_entity_edges failed: {exc}") from exc
+        finally:
+            self._write_lock.release()
+
+    async def remove_edges_from(self, src: str) -> None:
+        """Remove all outgoing edges from an entity name."""
+        conn = await self._ensure_init()
+        try:
+            await conn.execute("DELETE FROM entity_edges WHERE src = ?", (src,))
+            await conn.commit()
+        except Exception as exc:
+            raise StorageError(f"remove_edges_from failed: {exc}") from exc
+
+    async def remove_entity_edges(self, name: str) -> None:
+        """Remove all incoming and outgoing edges for an entity name."""
+        conn = await self._ensure_init()
+        try:
+            await conn.execute(
+                "DELETE FROM entity_edges WHERE src = ? OR dst = ?", (name, name)
+            )
+            await conn.commit()
+        except Exception as exc:
+            raise StorageError(f"remove_entity_edges failed: {exc}") from exc
+
+    async def expand_entity_names(self, seeds: list[str], hops: int = 2) -> list[str]:
+        """Return distinct entity names reachable from seeds within ``hops`` hops.
+
+        Seed names themselves are excluded. Edges are directed and may dangle:
+        a destination need not have an ``entity_metadata`` row.
+        """
+        if not seeds or hops < 1:
+            return []
+        conn = await self._ensure_init()
+        seed_set = set(seeds)
+        names: list[str] = []
+        seen: set[str] = set()
+        try:
+            for offset in range(0, len(seeds), 500):
+                chunk = seeds[offset : offset + 500]
+                placeholders = ",".join("?" * len(chunk))
+                async with conn.execute(
+                    f"""WITH RECURSIVE reach(name, depth) AS (
+                            SELECT dst, 1 FROM entity_edges WHERE src IN ({placeholders})
+                            UNION
+                            SELECT e.dst, r.depth + 1
+                            FROM entity_edges e JOIN reach r ON e.src = r.name
+                            WHERE r.depth < ?
+                        )
+                        SELECT DISTINCT name FROM reach""",
+                    (*chunk, hops),
+                ) as cur:
+                    rows = await cur.fetchall()
+                for row in rows:
+                    name = row[0]
+                    if name not in seed_set and name not in seen:
+                        seen.add(name)
+                        names.append(name)
+            return names
+        except Exception as exc:
+            raise StorageError(f"expand_entity_names failed: {exc}") from exc
+
     async def list_entity_metadata(self) -> list[dict]:
         """Return all entity-metadata rows as dicts, ordered by name."""
         conn = await self._ensure_init()
@@ -1249,6 +1377,32 @@ class DatabaseManager:
             return [dict(row) for row in rows]
         except Exception as exc:
             raise StorageError(f"list_entity_metadata failed: {exc}") from exc
+
+    async def delete_entity_cascade(self, name: str) -> bool:
+        """Atomically delete entity metadata and all incoming/outgoing edges.
+
+        Returns False when no metadata row existed. Edge rows are removed even
+        when the metadata row is already absent so reconciliation can clean up
+        partially deleted state.
+        """
+        conn = await self._ensure_init()
+        await self._write_lock.acquire()
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            await conn.execute(
+                "DELETE FROM entity_edges WHERE src = ? OR dst = ?", (name, name)
+            )
+            async with conn.execute(
+                "DELETE FROM entity_metadata WHERE name = ?", (name,)
+            ) as cur:
+                deleted = cur.rowcount > 0
+            await conn.commit()
+            return deleted
+        except Exception as exc:
+            await conn.rollback()
+            raise StorageError(f"delete_entity_cascade failed: {exc}") from exc
+        finally:
+            self._write_lock.release()
 
     async def delete_entity(self, name: str) -> bool:
         """Delete an entity-metadata row by name. Returns False when absent."""

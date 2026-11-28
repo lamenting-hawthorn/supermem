@@ -1,7 +1,7 @@
 # supermem
 
 > **Persistent AI memory without RAG** — local-first, lifecycle-aware retrieval
-> backed by SQLite FTS5, an embedded graph database, and your markdown vault.
+> backed by SQLite FTS5, a SQLite entity graph, and your markdown vault.
 
 [![PyPI](https://img.shields.io/pypi/v/supermem)](https://pypi.org/project/supermem/)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://python.org)
@@ -12,7 +12,7 @@
 
 An MCP (Model Context Protocol) server for trusted local stdio clients and
 authenticated loopback HTTP clients. It provides **persistent, structured
-memory** backed by SQLite plus an optional graph database. Supported memory
+memory** backed by SQLite, including its derived entity graph. Supported memory
 retrieval stops at lifecycle-aware tiers 1–3; raw-vault Agent navigation (Tier
 4) is unavailable until a source-aware lifecycle broker exists.
 
@@ -21,7 +21,7 @@ retrieval stops at lifecycle-aware tiers 1–3; raw-vault Agent navigation (Tier
 | Capability | What it gives you |
 |------------|-------------------|
 | **Boundary-aware retrieval** | Fast FTS5 first, graph expansion second, and optional vector search third. Every supported transport stops at Tier 3. |
-| **Local-first vault** | Markdown files remain portable and inspectable; SQLite/Kuzu/sqlite-vec indexes can be rebuilt. |
+| **Local-first vault** | Markdown files remain portable and inspectable; SQLite graph/FTS and sqlite-vec indexes can be rebuilt. |
 | **Memory lifecycle** | Observations carry provenance, confidence, sensitivity, validity, TTL, and `active`/`retracted` status metadata. |
 | **Retraction workflow** | Stale or sensitive observations can be retracted from FTS, vector-backed retrieval, timelines, and derived summaries. |
 | **Local productivity insights** | Heuristic open-task extraction, follow-up suggestions, and day summaries without an LLM call. |
@@ -100,8 +100,8 @@ Query
   ├─ optional: local cross-encoder rerank          flag-gated (SUPERMEM_RERANKER=true)
   │          re-orders the top-50 fused candidates (fastembed TextCrossEncoder)
   │
-  ├─ Tier 2: Kuzu embedded graph expansion         ~5ms    optional (install kuzu)
-  │          BFS entity expansion seeded by fused hits
+  ├─ Tier 2: SQLite entity-graph expansion         local   always available
+  │          recursive BFS entity expansion seeded by fused hits
   │
   └─ Tier 4: raw-vault Agent navigation            unavailable
              pending a source-aware lifecycle broker
@@ -284,7 +284,7 @@ issued. Clients needing persistent protocol sessions should use local stdio.
 ## Privacy and Security
 
 Wrap sensitive content in `<private>...</private>` tags. It is stripped before
-writing to any storage layer (SQLite, Kuzu, vector store). Raw Agent vault content
+writing to any storage layer (SQLite or vector store). Raw Agent vault content
 and metadata inspection are unavailable until a source-aware lifecycle broker
 exists. The restricted executor is not a hostile-code sandbox; remote execution
 remains unsupported.
@@ -322,7 +322,7 @@ uv run pytest tests/integration/ -v              # integration (real storage)
 uv run pytest tests/ --cov=supermem --cov-report=term-missing  # with coverage
 ```
 
-Coverage gate: 60% (CI enforced). Kuzu and Anthropic tests are auto-skipped if packages are not installed.
+Coverage gate: 60% (CI enforced). Anthropic tests are auto-skipped if the package is not installed.
 
 ---
 

@@ -27,7 +27,6 @@ dependencies = [
 
     # ── Storage ───────────────────────────────────────────────────────────────
     "aiosqlite>=0.22.1",
-    "kuzu>=0.11.3",
     "watchdog>=6.0.0",
     # sqlite-vec: loadable SQLite extension powering the default vector tier
     "sqlite-vec>=0.1.6",

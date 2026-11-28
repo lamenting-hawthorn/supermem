@@ -11,7 +11,7 @@ import pytest_asyncio
 
 from supermem.indexer.vault import VaultIndexer
 from supermem.storage.database import DatabaseManager
-from supermem.storage.graph import KuzuGraphManager
+from supermem.storage.graph import SqliteGraphStore
 
 
 @pytest_asyncio.fixture
@@ -22,11 +22,11 @@ async def db(tmp_path: Path) -> DatabaseManager:
     await d.close()
 
 
-@pytest.fixture
-def graph(tmp_path: Path) -> KuzuGraphManager:
-    g = KuzuGraphManager(tmp_path / "graph")
-    g.init()
-    return g
+@pytest_asyncio.fixture
+async def graph(db: DatabaseManager) -> SqliteGraphStore:
+    store = SqliteGraphStore(db)
+    store.init()
+    return store
 
 
 @pytest.fixture
@@ -38,7 +38,7 @@ def vault(tmp_path: Path) -> Path:
 
 @pytest_asyncio.fixture
 async def indexer(
-    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+    db: DatabaseManager, graph: SqliteGraphStore, vault: Path
 ) -> VaultIndexer:
     return VaultIndexer(db=db, graph=graph, vault_path=vault)
 
@@ -163,6 +163,43 @@ async def test_reindex_supersedes_old_entity_content(
 
 
 @pytest.mark.asyncio
+async def test_failed_edge_write_does_not_mark_file_clean(
+    indexer: VaultIndexer,
+    db: DatabaseManager,
+    graph: SqliteGraphStore,
+    vault: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    note = vault / "Retry.md"
+    note.write_text("# Retry v1 links [[Bob]]")
+    await indexer.index_file(note)
+    last_indexed = await db.get_entity_last_indexed("Retry")
+    assert last_indexed is not None
+
+    note.write_text("# Retry v2 links [[Carol]]")
+    new_mtime = time.time() + 1
+    os.utime(note, (new_mtime, new_mtime))
+
+    original_incremental_update = graph.incremental_update
+
+    async def fail_incremental_update(entity_name: str, new_targets: list[str]) -> None:
+        raise RuntimeError("simulated edge-write failure")
+
+    monkeypatch.setattr(graph, "incremental_update", fail_incremental_update)
+    count = await indexer.walk()
+
+    assert count == 0
+    assert await db.get_entity_last_indexed("Retry") == last_indexed
+
+    monkeypatch.setattr(graph, "incremental_update", original_incremental_update)
+    count = await indexer.walk()
+
+    assert count == 1
+    assert await graph.get_neighbors("Retry") == ["Carol"]
+    assert await db.get_entity_last_indexed("Retry") != last_indexed
+
+
+@pytest.mark.asyncio
 async def test_walk_reconciles_deleted_file(
     indexer: VaultIndexer, db: DatabaseManager, vault: Path
 ) -> None:
@@ -190,6 +227,31 @@ async def test_on_deleted_supersedes_and_removes_metadata(
 
     assert await db.get_entity_last_indexed("Mallory") is None
     assert await db.fts_search("secret") == []
+
+
+@pytest.mark.asyncio
+async def test_on_deleted_cascades_incoming_and_outgoing_edges(
+    indexer: VaultIndexer,
+    db: DatabaseManager,
+    graph: SqliteGraphStore,
+    vault: Path,
+) -> None:
+    target = vault / "Target.md"
+    target.write_text("# Target links [[Outbound]]")
+    source = vault / "Source.md"
+    source.write_text("# Source links [[Target]]")
+    outbound = vault / "Outbound.md"
+    outbound.write_text("# Outbound")
+    await indexer.walk()
+    assert await graph.get_neighbors("Source") == ["Target"]
+    assert await graph.get_neighbors("Target") == ["Outbound"]
+
+    await indexer.on_deleted(target)
+
+    assert await db.get_entity_last_indexed("Target") is None
+    assert await graph.get_neighbors("Source") == []
+    assert await graph.get_neighbors("Target") == []
+    assert await graph.get_neighbors("Outbound") == []
 
 
 # ── Vector ingestion ─────────────────────────────────────────────────────────
@@ -220,7 +282,7 @@ class _FakeVector:
 
 @pytest.mark.asyncio
 async def test_index_file_ingests_vectors_when_available(
-    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+    db: DatabaseManager, graph: SqliteGraphStore, vault: Path
 ) -> None:
     fake = _FakeVector()
     indexer = VaultIndexer(db=db, graph=graph, vector=fake, vault_path=vault)
@@ -238,7 +300,7 @@ async def test_index_file_ingests_vectors_when_available(
 
 @pytest.mark.asyncio
 async def test_index_file_no_vector_does_not_raise(
-    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+    db: DatabaseManager, graph: SqliteGraphStore, vault: Path
 ) -> None:
     indexer = VaultIndexer(db=db, graph=graph, vector=None, vault_path=vault)
     note = vault / "Grace.md"
@@ -248,7 +310,7 @@ async def test_index_file_no_vector_does_not_raise(
 
 @pytest.mark.asyncio
 async def test_on_deleted_cleans_vectors(
-    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+    db: DatabaseManager, graph: SqliteGraphStore, vault: Path
 ) -> None:
     fake = _FakeVector()
     indexer = VaultIndexer(db=db, graph=graph, vector=fake, vault_path=vault)
@@ -398,7 +460,7 @@ class _RecordingVectorStore:
 
 @pytest.mark.asyncio
 async def test_walk_routes_vector_ingestion_through_upsert_many(
-    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+    db: DatabaseManager, graph: SqliteGraphStore, vault: Path
 ) -> None:
     vector = _RecordingVectorStore()
     indexer = VaultIndexer(db=db, graph=graph, vector=vector, vault_path=vault)
@@ -420,7 +482,7 @@ async def test_walk_routes_vector_ingestion_through_upsert_many(
 
 @pytest.mark.asyncio
 async def test_index_file_uses_per_file_upsert_not_batch(
-    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+    db: DatabaseManager, graph: SqliteGraphStore, vault: Path
 ) -> None:
     vector = _RecordingVectorStore()
     indexer = VaultIndexer(db=db, graph=graph, vector=vector, vault_path=vault)

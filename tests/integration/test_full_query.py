@@ -1,7 +1,7 @@
 """Integration tests — real temp vault → index → search all tiers.
 
-These tests spin up real storage (SQLite, optional Kuzu), write real markdown
-files to a temp vault, run the VaultIndexer, and assert that the HybridRetriever
+These tests spin up real SQLite storage, write real markdown files to a temp
+vault, run the VaultIndexer, and assert that the HybridRetriever
 finds the expected observations without mocking any storage layer.
 """
 
@@ -17,7 +17,7 @@ from supermem.capture.session import SessionManager
 from supermem.indexer.vault import VaultIndexer
 from supermem.retrieval.hybrid import HybridRetriever
 from supermem.storage.database import DatabaseManager
-from supermem.storage.graph import KuzuGraphManager
+from supermem.storage.graph import SqliteGraphStore
 from supermem.storage.vector import ChromaManager
 
 
@@ -29,11 +29,11 @@ async def db(tmp_path: Path) -> DatabaseManager:
     await d.close()
 
 
-@pytest.fixture
-def graph(tmp_path: Path) -> KuzuGraphManager:
-    g = KuzuGraphManager(tmp_path / "graph")
-    g.init()
-    return g
+@pytest_asyncio.fixture
+async def graph(db: DatabaseManager) -> SqliteGraphStore:
+    store = SqliteGraphStore(db)
+    store.init()
+    return store
 
 
 @pytest.fixture
@@ -44,7 +44,7 @@ def vault(tmp_path: Path) -> Path:
 
 
 @pytest_asyncio.fixture
-async def retriever(db: DatabaseManager, graph: KuzuGraphManager) -> HybridRetriever:
+async def retriever(db: DatabaseManager, graph: SqliteGraphStore) -> HybridRetriever:
     chroma = ChromaManager()
     return HybridRetriever(db=db, graph=graph, vector=chroma)
 
@@ -57,7 +57,7 @@ async def retriever(db: DatabaseManager, graph: KuzuGraphManager) -> HybridRetri
 @pytest.mark.asyncio
 async def test_vault_index_then_fts_search(
     db: DatabaseManager,
-    graph: KuzuGraphManager,
+    graph: SqliteGraphStore,
     vault: Path,
     retriever: HybridRetriever,
 ) -> None:
@@ -76,7 +76,7 @@ async def test_vault_index_then_fts_search(
 @pytest.mark.asyncio
 async def test_multiple_files_all_indexed(
     db: DatabaseManager,
-    graph: KuzuGraphManager,
+    graph: SqliteGraphStore,
     vault: Path,
     retriever: HybridRetriever,
 ) -> None:
@@ -95,7 +95,7 @@ async def test_multiple_files_all_indexed(
 @pytest.mark.asyncio
 async def test_private_content_not_indexed(
     db: DatabaseManager,
-    graph: KuzuGraphManager,
+    graph: SqliteGraphStore,
     vault: Path,
     retriever: HybridRetriever,
 ) -> None:
@@ -116,12 +116,9 @@ async def test_private_content_not_indexed(
 
 @pytest.mark.asyncio
 async def test_wikilinks_create_graph_edges(
-    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+    db: DatabaseManager, graph: SqliteGraphStore, vault: Path
 ) -> None:
-    """Wikilinks in markdown create edges in the Kuzu graph."""
-    if not graph.available:
-        pytest.skip("kuzu not installed")
-
+    """Wikilinks in markdown create edges in the entity graph."""
     (vault / "alice.md").write_text("Alice works with [[Bob]] and [[Carol]].")
     (vault / "bob.md").write_text("Bob is a data engineer.")
     (vault / "carol.md").write_text("Carol is a designer.")
@@ -129,7 +126,7 @@ async def test_wikilinks_create_graph_edges(
     await indexer.walk()
 
     # alice should have edges to bob and carol
-    related = graph.expand(["alice"], hops=1)
+    related = await graph.expand(["alice"], hops=1)
     names_lower = [r.lower() for r in related]
     assert "bob" in names_lower or "Bob" in related
     assert "carol" in names_lower or "Carol" in related
@@ -138,14 +135,11 @@ async def test_wikilinks_create_graph_edges(
 @pytest.mark.asyncio
 async def test_tier2_graph_expansion(
     db: DatabaseManager,
-    graph: KuzuGraphManager,
+    graph: SqliteGraphStore,
     vault: Path,
     retriever: HybridRetriever,
 ) -> None:
     """Tier 2 graph expansion finds observations reachable via wikilinks."""
-    if not graph.available:
-        pytest.skip("kuzu not installed")
-
     (vault / "alice.md").write_text("Alice is the CTO. She works with [[Bob]].")
     (vault / "bob.md").write_text("Bob manages a distributed caching system.")
     indexer = VaultIndexer(db=db, graph=graph, vault_path=vault)
@@ -191,7 +185,7 @@ async def test_session_lifecycle(db: DatabaseManager) -> None:
 @pytest.mark.asyncio
 async def test_dedup_prevents_duplicate_indexing(
     db: DatabaseManager,
-    graph: KuzuGraphManager,
+    graph: SqliteGraphStore,
     vault: Path,
     retriever: HybridRetriever,
 ) -> None:

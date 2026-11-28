@@ -11,7 +11,6 @@ services:
     environment:
       - SUPERMEM_VAULT_PATH=/vault
       - SUPERMEM_DB_PATH=/data/supermem.db
-      - SUPERMEM_KUZU_PATH=/data/graph
       - MCP_TRANSPORT=stdio
     restart: unless-stopped
 
@@ -29,7 +28,6 @@ services:
     environment:
       - SUPERMEM_VAULT_PATH=/vault
       - SUPERMEM_DB_PATH=/data/supermem.db
-      - SUPERMEM_KUZU_PATH=/data/graph
       - SUPERMEM_WORKER_HOST=0.0.0.0
       - SUPERMEM_WORKER_PORT=37777
     restart: unless-stopped

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Replaced the archived KuzuDB graph backend with an `entity_edges` adjacency table in the authoritative SQLite database, recursive-CTE traversal, and a narrow backend-neutral `GraphStore` seam. Entity edges remain derived state re-extracted from `[[wikilinks]]` when the vault is reindexed, so no Kuzu data migration is required. The first schema upgrade marks existing entity rows dirty so the next vault walk repopulates edges even when file mtimes are unchanged.
+- Backup and restore now need only the vault plus the main SQLite database for lifecycle and graph state; there is no separate graph database directory.
+
+### Removed
+- Removed the `kuzu` dependency, `SUPERMEM_KUZU_PATH`, and separate graph-path configuration.
+
 ## [0.4.0] - 2026-09-24
 
 ### Added

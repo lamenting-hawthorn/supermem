@@ -28,7 +28,7 @@ RecallError = SupermemError
 
 
 class StorageError(SupermemError):
-    """Raised when a read/write to SQLite, Kuzu, or Chroma fails."""
+    """Raised when a read/write to SQLite or a vector backend fails."""
 
     recovery_hint = (
         "Check that the database path is writable and not locked by another process. "
@@ -54,10 +54,10 @@ class VaultIndexError(SupermemError):
 
 
 class GraphTraversalError(SupermemError):
-    """Raised when Kuzu graph traversal fails or returns corrupt data."""
+    """Raised when entity-graph traversal fails or returns corrupt data."""
 
     recovery_hint = (
-        "The graph database may be corrupt. "
+        "The SQLite graph adjacency state may be corrupt. "
         "Run `POST /index/rebuild` via the worker API to rebuild the entity graph."
     )
 

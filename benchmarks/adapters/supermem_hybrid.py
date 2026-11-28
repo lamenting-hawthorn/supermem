@@ -123,25 +123,15 @@ class SupermemHybridAdapter(SupermemFtsAdapter):
         # index_file's mtime/last_indexed guard and never ingests vectors.
         await self._prepare(workspace, dataset_dir)
         assert isinstance(self._db, DatabaseManager)
-        graph = (
-            self._graph if (self._graph is not None and self._graph.available) else None
-        )
+        assert self._graph is not None
         self._indexer = VaultIndexer(
-            self._db, graph, vector=self._vector, vault_path=workspace
+            self._db, self._graph, vector=self._vector, vault_path=workspace
         )
         await self._indexer.walk()
         await self._stamp_observed_at(dataset_dir)
-        # GraphRetriever dereferences .available, so it needs a manager object,
-        # never None — an un-initialised manager simply reports unavailable.
-        from supermem.storage.graph import KuzuGraphManager
-
         self._hybrid = HybridRetriever(
             db=self._db,
-            graph=(
-                self._graph
-                if self._graph is not None
-                else KuzuGraphManager(workspace / "graph-unused" / "g.kz")
-            ),
+            graph=self._graph,
             vector=self._vector,
         )
 

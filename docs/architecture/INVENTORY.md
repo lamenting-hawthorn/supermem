@@ -8,7 +8,7 @@ worktree `/Users/raghav/Supermem/supermem-architecture`.
 
 supermem is a local-first personal memory system. The supported product surface is:
 
-- markdown vault indexing into lifecycle-aware SQLite FTS5, Kuzu graph, and optional vector search;
+- markdown vault indexing into lifecycle-aware SQLite FTS5, SQLite entity-graph expansion, and optional vector search;
 - retrieval through the primary FastMCP server over trusted local stdio or authenticated loopback HTTP;
 - an optional authenticated loopback Worker HTTP API/dashboard;
 - import connectors that convert external data into editable markdown in the vault;
@@ -33,7 +33,7 @@ Important constraints:
 | Worker transport | `worker/app.py` | FastAPI dashboard/API, startup composition, auth, backup, insights, retraction |
 | Retrieval | `supermem/retrieval/` | FTS, graph expansion, vector search, RRF hybrid fusion, optional rerank, disabled Tier 4 adapter |
 | Storage authority | `supermem/storage/database.py` | SQLite schema, lifecycle rules, FTS projection, sessions, observations, summaries, entity metadata |
-| Derived graph | `supermem/storage/graph.py` | Kuzu entity nodes and wikilink edges |
+| Derived graph | `supermem/storage/graph.py` | SQLite entity adjacency and wikilink edges |
 | Derived vectors | `supermem/storage/vector*.py` | embedding identity/providers, sqlite-vec default backend, legacy Chroma backend, backend selection |
 | Vault indexing | `supermem/indexer/vault.py` | markdown scan, private stripping, wikilink extraction, SQLite/graph/vector projection updates, watcher |
 | Capture | `supermem/capture/` | observation writes, compression, sessions, timelines, deterministic local insights |
@@ -51,8 +51,8 @@ Important constraints:
 | Observation content and lifecycle | `observations` table in SQLite | `content_fts` projection, vector chunks, graph entity links |
 | Observation retraction audit | `retraction_audit` table | none |
 | Session state and summaries | `sessions`, `summaries` tables | worker/MCP in-memory session id during process lifetime |
-| Vault source content | markdown files in configured vault | indexed `entity_content` observations, Kuzu nodes/edges, vector chunks |
-| Entity indexing metadata | `entity_metadata` table | Kuzu nodes/edges |
+| Vault source content | markdown files in configured vault | indexed `entity_content` observations, `entity_edges` adjacency, vector chunks |
+| Entity indexing metadata | `entity_metadata` table | `entity_edges` adjacency |
 | Vector embedding identity | sqlite-vec metadata or Chroma collection metadata | active provider resolution in `vector_factory.py` |
 | Runtime service objects | MCP `ServerContext`; worker module globals | duplicated composition logic across MCP and worker |
 | Configuration | intended owner `supermem/config.py` | direct `os.getenv` use in hooks, rerank, MCP transport, logging, agent settings, benchmark adapters |
@@ -94,7 +94,7 @@ Observed deviations:
 - SQLite/FTS5: canonical production storage and keyword retrieval.
 - sqlite-vec: default vector store.
 - ChromaDB: optional legacy vector backend retained as an explicit compatibility backend.
-- Kuzu: optional embedded graph store.
+- SQLite recursive CTEs: entity-graph adjacency and traversal in the authoritative database.
 - fastembed: default local embedding and rerank provider.
 - OpenAI-compatible endpoints: remote/local embedding and LLM providers.
 - FastMCP stdio/loopback HTTP: primary MCP transport.

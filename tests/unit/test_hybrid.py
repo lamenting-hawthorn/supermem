@@ -12,7 +12,7 @@ import pytest_asyncio
 from supermem.core.retriever import RetrievalResult
 from supermem.retrieval.hybrid import HybridRetriever
 from supermem.storage.database import DatabaseManager
-from supermem.storage.graph import KuzuGraphManager
+from supermem.storage.graph import SqliteGraphStore
 from supermem.storage.vector import ChromaManager
 
 
@@ -87,11 +87,11 @@ async def db(tmp_path: Path) -> DatabaseManager:
     await d.close()
 
 
-@pytest.fixture
-def graph(tmp_path: Path) -> KuzuGraphManager:
-    g = KuzuGraphManager(tmp_path / "graph")
-    g.init()
-    return g
+@pytest_asyncio.fixture
+async def graph(db: DatabaseManager) -> SqliteGraphStore:
+    store = SqliteGraphStore(db)
+    store.init()
+    return store
 
 
 @pytest.fixture
@@ -102,7 +102,7 @@ def chroma() -> ChromaManager:
 
 @pytest_asyncio.fixture
 async def retriever(
-    db: DatabaseManager, graph: KuzuGraphManager, chroma: ChromaManager
+    db: DatabaseManager, graph: SqliteGraphStore, chroma: ChromaManager
 ) -> HybridRetriever:
     return HybridRetriever(db=db, graph=graph, vector=chroma)
 

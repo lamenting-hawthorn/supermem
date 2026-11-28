@@ -1,4 +1,4 @@
-"""VaultIndexer — walks the markdown vault, populates SQLite + Kuzu.
+"""VaultIndexer — walks the markdown vault, populates SQLite graph/FTS/vectors.
 
 Also starts a watchdog file-watcher that re-indexes changed files live
 without restarting the MCP server.
@@ -19,8 +19,8 @@ from supermem.privacy import PrivacyFilter
 from supermem.core.vector_store import VectorStore
 
 if TYPE_CHECKING:
+    from supermem.core.graph_store import GraphStore
     from supermem.storage.database import DatabaseManager
-    from supermem.storage.graph import KuzuGraphManager
 
 log = get_logger(__name__)
 
@@ -29,9 +29,9 @@ _WIKILINK_RE = re.compile(r"\[\[([^\[\]|#]+?)(?:[|#][^\[\]]*)?\]\]")
 
 class VaultIndexer:
     """
-    Indexes markdown files from the vault into SQLite (entity_metadata + FTS5),
-    Kuzu (entity graph edges from wikilinks) and, when available, the configured
-    vector backend (semantic chunks).
+    Indexes markdown files from the vault into SQLite (entity_metadata, entity
+    graph edges, and FTS5) and, when available, the configured vector backend
+    (semantic chunks).
 
     Call walk() for a full re-index at startup.
     Call start_watcher() to begin live file-change monitoring.
@@ -40,7 +40,7 @@ class VaultIndexer:
     def __init__(
         self,
         db: "DatabaseManager",
-        graph: "KuzuGraphManager",
+        graph: "GraphStore",
         vector: VectorStore | None = None,
         vault_path: Path | None = None,
     ):
@@ -77,7 +77,7 @@ class VaultIndexer:
         return count
 
     async def index_file(self, path: Path) -> None:
-        """Index a single markdown file: entity_metadata, Kuzu graph, FTS, vectors."""
+        """Index one markdown file: entity metadata, graph edges, FTS, vectors."""
         job = await self._index_file_core(path)
         if job is not None:
             entity_name, clean_content, obs_id = job
@@ -104,17 +104,10 @@ class VaultIndexer:
         clean_content = self._strip_private(content)
         links = self._extract_wikilinks(clean_content)
 
-        await self._db.upsert_entity(
-            name=entity_name,
-            file_path=str(path),
-            wikilink_count=len(links),
-        )
-
         if self._graph is not None and self._graph.available:
-            self._graph.incremental_update(
+            await self._graph.incremental_update(
                 entity_name=entity_name,
                 new_targets=links,
-                file_path=str(path),
             )
 
         # Index file content as an observation for FTS search. source_id is the
@@ -127,13 +120,19 @@ class VaultIndexer:
         # Only the newest revision stays active (stale-revision bug, SF-4).
         await self._db.supersede_by_source(entity_name, exclude_id=obs_id)
 
+        await self._db.upsert_entity(
+            name=entity_name,
+            file_path=str(path),
+            wikilink_count=len(links),
+        )
+
         return entity_name, clean_content, obs_id
 
     async def on_deleted(self, path: Path, entity_name: str | None = None) -> None:
         """Handle deletion of a vault file across all stores. Idempotent.
 
         Supersedes any active ``entity_content`` observations for the source,
-        removes its ``entity_metadata`` row, detaches the Kuzu node, and
+        removes its ``entity_metadata`` row, removes entity-graph edges, and
         deletes the source vectors. Each step degrades gracefully.
         """
         name = entity_name or self._path_to_entity_name(path)
@@ -145,12 +144,6 @@ class VaultIndexer:
             log.warning("vault_delete_supersede_failed", entity=name, error=str(exc))
 
         await self._remove_entity_metadata(name)
-
-        if self._graph is not None and self._graph.available:
-            try:
-                self._graph.remove_entity(name)
-            except Exception as exc:
-                log.warning("vault_delete_graph_failed", entity=name, error=str(exc))
 
         if self._vector is not None and self._vector.available:
             try:
@@ -181,9 +174,9 @@ class VaultIndexer:
                 await self.on_deleted(Path(row["file_path"]), entity_name=row["name"])
 
     async def _remove_entity_metadata(self, entity_name: str) -> None:
-        """Delete an entity_metadata row by name through the storage owner."""
+        """Delete entity metadata and graph edges through the storage owner."""
         try:
-            await self._db.delete_entity(entity_name)
+            await self._db.delete_entity_cascade(entity_name)
         except Exception as exc:
             log.warning(
                 "vault_entity_metadata_delete_failed",
@@ -440,11 +433,11 @@ class VaultIndexer:
         Creates temporary storage instances for the index run.
         """
         from supermem.storage.database import DatabaseManager
-        from supermem.storage.graph import KuzuGraphManager
+        from supermem.storage.graph import SqliteGraphStore
 
         async def _run() -> None:
             async with DatabaseManager() as db:
-                graph = KuzuGraphManager()
+                graph = SqliteGraphStore(db)
                 graph.init()
                 indexer = cls(db=db, graph=graph)
                 await indexer.index_file_list(paths)

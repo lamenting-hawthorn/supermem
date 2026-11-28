@@ -85,7 +85,7 @@ mcp_server/server.py — FastMCP, exposes lifecycle-aware retrieval tools
   ▼
 supermem/ — HybridRetriever (FTS5 ∥ vector RRF fusion + graph expansion, tiers 1–3)
   ├── supermem/storage/database.py  — SQLite via aiosqlite
-  ├── supermem/storage/graph.py     — Kuzu graph DB
+  ├── supermem/storage/graph.py     — SQLite entity-graph delegate
   ├── supermem/storage/vector.py    — vector backends (sqlite-vec default, deprecated Chroma compatibility extra)
   └── supermem/indexer/vault.py     — walks vault, populates stores
 

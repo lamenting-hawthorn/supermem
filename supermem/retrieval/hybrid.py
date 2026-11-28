@@ -6,7 +6,7 @@ Lifecycle/authority filtering is applied after fusion so retracted,
 superseded, archived, expired, or out-of-validity rows can never surface
 regardless of where a tier ranked them. Explicit temporal expressions can add
 a bounded observed-time boost; duration questions are deliberately excluded.
-The Kuzu graph tier remains post-fusion enrichment rather than a ranked query
+The entity-graph tier remains post-fusion enrichment rather than a ranked query
 signal.
 
 Tier 4 (raw-vault Agent) remains outside the fusion ladder: requests are
@@ -30,8 +30,8 @@ from supermem.retrieval.temporal import TemporalRetriever
 from supermem.storage.database import allowed_sensitivities
 
 if TYPE_CHECKING:
+    from supermem.core.graph_store import GraphStore
     from supermem.storage.database import DatabaseManager
-    from supermem.storage.graph import KuzuGraphManager
 
 log = get_logger(__name__)
 
@@ -143,7 +143,7 @@ class HybridRetriever:
     def __init__(
         self,
         db: "DatabaseManager",
-        graph: "KuzuGraphManager",
+        graph: "GraphStore",
         vector: VectorStore | None = None,
     ) -> None:
         from supermem.retrieval.fts import FTSRetriever

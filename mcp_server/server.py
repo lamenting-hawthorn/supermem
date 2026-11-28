@@ -73,7 +73,7 @@ log = get_logger(__name__)
 class ServerContext:
     stores: Any = None  # MemoryStores
     db: Any = None  # DatabaseManager
-    graph: Any = None  # KuzuGraphManager
+    graph: Any = None  # GraphStore
     vector: Any = None  # VectorStore
     retriever: Any = None  # HybridRetriever
     capture: Any = None  # ObservationCapture
@@ -444,7 +444,7 @@ async def supermem_hybrid(
     """
     Hybrid memory search (RRF-fused tiers) with digest-verifiable citations.
 
-    Runs the lifecycle-aware tiers concurrently (FTS5 1, Kuzu graph 2,
+    Runs the lifecycle-aware tiers concurrently (FTS5 1, entity graph 2,
     vector 3) and fuses with RRF; the optional reranker only re-orders the
     fused set. Raw Agent vault navigation (Tier 4) is unavailable until a
     source-aware lifecycle broker exists.
@@ -492,7 +492,7 @@ async def supermem_hybrid(
         return {
             "query": query,
             "source_tier": result.source_tier,
-            "tier_label": {1: "FTS5", 2: "Kuzu graph", 3: "vector"}.get(
+            "tier_label": {1: "FTS5", 2: "entity graph", 3: "vector"}.get(
                 result.source_tier, "none"
             ),
             "latency_ms": round(result.latency_ms, 1),
@@ -810,9 +810,10 @@ async def retract_observation(
 async def _startup() -> None:
     """Initialise storage, indexer, retriever, and session on server start.
 
-    Critical failures (database unavailable) are re-raised so the caller knows
-    the server is non-functional. Non-critical failures (graph, vector, vault
-    indexer) are logged and the server continues in degraded mode.
+    Critical failures (database and its embedded entity graph unavailable) are
+    re-raised so the caller knows the server is non-functional. Non-critical
+    failures (vector, vault indexer) are logged and the server continues in
+    degraded mode.
     """
     from supermem.composition import open_memory_stores
     from supermem.capture.session import SessionManager
@@ -821,7 +822,8 @@ async def _startup() -> None:
     from supermem.indexer.vault import VaultIndexer
 
     # Canonical store wiring: database failure is critical and propagates;
-    # graph/vector degradation policy is owned by the composition module.
+    # the entity graph shares that database lifecycle, while vector degradation
+    # policy is owned by the composition module.
     _ctx.stores = await open_memory_stores()
     _ctx.db = _ctx.stores.db
     _ctx.graph = _ctx.stores.graph

@@ -1,4 +1,4 @@
-"""GraphRetriever — Tier 2: Kuzu graph expansion of FTS hits."""
+"""GraphRetriever — Tier 2: entity-graph expansion of FTS hits."""
 
 from __future__ import annotations
 
@@ -8,22 +8,22 @@ from supermem.core.retriever import BaseRetriever, RetrievalResult
 from supermem.logging import get_logger
 
 if TYPE_CHECKING:
+    from supermem.core.graph_store import GraphStore
     from supermem.storage.database import DatabaseManager
-    from supermem.storage.graph import KuzuGraphManager
 
 log = get_logger(__name__)
 
 
 class GraphRetriever(BaseRetriever):
     """
-    Tier 2 — Kuzu graph expansion.
+    Tier 2 — entity-graph expansion.
 
     Takes obs_ids from tier 1, seeds the entity graph with their mentions,
     expands via BFS to related entities, then resolves back to obs_ids.
     Returns NEW obs_ids not already found by FTS.
     """
 
-    def __init__(self, db: "DatabaseManager", graph: "KuzuGraphManager") -> None:
+    def __init__(self, db: "DatabaseManager", graph: "GraphStore") -> None:
         self._db = db
         self._graph = graph
 
@@ -54,7 +54,7 @@ class GraphRetriever(BaseRetriever):
         Expand from seed obs_ids via the entity graph.
 
         1. Look up entity names that appear in the seed observations.
-        2. BFS-expand those entities through LINKS_TO edges.
+        2. BFS-expand those entities through entity_edges adjacency.
         3. Resolve expanded entity names back to observation IDs.
         """
         t0 = self._now_ms()
@@ -70,7 +70,7 @@ class GraphRetriever(BaseRetriever):
                     source_tier=self.tier, latency_ms=self._now_ms() - t0
                 )
 
-            related = self._graph.expand(entity_names, hops=hops)
+            related = await self._graph.expand(entity_names, hops=hops)
             if not related:
                 return RetrievalResult(
                     source_tier=self.tier, latency_ms=self._now_ms() - t0

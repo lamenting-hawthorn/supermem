@@ -13,7 +13,7 @@ import pytest_asyncio
 from supermem.retrieval.hybrid import HybridRetriever, score_interpolate
 from supermem.retrieval.temporal import parse_time_window
 from supermem.storage.database import DatabaseManager
-from supermem.storage.graph import KuzuGraphManager
+from supermem.storage.graph import SqliteGraphStore
 
 
 def ts(year: int, month: int, day: int, hour: int = 12) -> float:
@@ -143,16 +143,16 @@ async def db(tmp_path: Path) -> DatabaseManager:
     await database.close()
 
 
-@pytest.fixture
-def graph(tmp_path: Path) -> KuzuGraphManager:
-    manager = KuzuGraphManager(tmp_path / "graph")
+@pytest_asyncio.fixture
+async def graph(db: DatabaseManager) -> SqliteGraphStore:
+    manager = SqliteGraphStore(db)
     manager.init()
     return manager
 
 
 @pytest.mark.asyncio
 async def test_score_interp_end_to_end_real_database(
-    db: DatabaseManager, graph: KuzuGraphManager
+    db: DatabaseManager, graph: SqliteGraphStore
 ) -> None:
     alpha = await db.write_observation("project alpha uses calibrated retrieval")
     await db.write_observation("unrelated project beta note")
@@ -167,7 +167,7 @@ async def test_score_interp_end_to_end_real_database(
 
 @pytest.mark.asyncio
 async def test_invalid_fusion_raises(
-    db: DatabaseManager, graph: KuzuGraphManager
+    db: DatabaseManager, graph: SqliteGraphStore
 ) -> None:
     retriever = HybridRetriever(db=db, graph=graph, vector=None)
     with pytest.raises(ValueError, match="Unknown fusion mode"):
@@ -176,7 +176,7 @@ async def test_invalid_fusion_raises(
 
 @pytest.mark.asyncio
 async def test_time_window_channel_end_to_end(
-    db: DatabaseManager, graph: KuzuGraphManager
+    db: DatabaseManager, graph: SqliteGraphStore
 ) -> None:
     now_utc = datetime.now(timezone.utc)
     today_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -205,7 +205,7 @@ async def test_time_window_channel_end_to_end(
 
 @pytest.mark.asyncio
 async def test_time_window_checks_all_content_candidates_without_recency_truncation(
-    db: DatabaseManager, graph: KuzuGraphManager, monkeypatch: pytest.MonkeyPatch
+    db: DatabaseManager, graph: SqliteGraphStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now_utc = datetime.now(timezone.utc)
     today_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -270,7 +270,7 @@ async def test_time_window_checks_all_content_candidates_without_recency_truncat
 
 @pytest.mark.asyncio
 async def test_duration_guard_prevents_time_channel(
-    db: DatabaseManager, graph: KuzuGraphManager
+    db: DatabaseManager, graph: SqliteGraphStore
 ) -> None:
     await db.write_observation("release alpha was updated", observed_at=time.time())
     retriever = HybridRetriever(db=db, graph=graph, vector=None)
@@ -310,7 +310,7 @@ async def test_temporal_retriever_database_failure_degrades_empty(
 
 @pytest.mark.asyncio
 async def test_pure_time_window_results_are_tier_one_when_content_channels_empty(
-    db: DatabaseManager, graph: KuzuGraphManager
+    db: DatabaseManager, graph: SqliteGraphStore
 ) -> None:
     now_utc = datetime.now(timezone.utc)
     today_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
