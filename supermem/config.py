@@ -169,21 +169,24 @@ def vector_backend_from_env() -> str:
 SUPERMEM_VECTOR_BACKEND: str = vector_backend_from_env()
 
 
-# ── Vector relevance floor ──────────────────────────────────────────────────
-# SUPERMEM_VECTOR_MAX_DISTANCE: cosine-distance cutoff for the sqlite-vec
-# tier. KNN otherwise always returns top-k nearest rows — including
+# ── Vector recall floor ─────────────────────────────────────────────────────
+# SUPERMEM_VECTOR_MAX_DISTANCE: generous cosine-distance recall floor for the
+# sqlite-vec tier. KNN otherwise always returns top-k nearest rows — including
 # irrelevant hits for out-of-scope queries — so hits worse than this are
-# dropped. Calibrated on the frozen bench corpus for the default embedder
-# (BAAI/bge-small-en-v1.5): true hits ≲0.31, noise ≳0.36. Retune per
-# embedding model/corpus; "off"/"none" disables the floor.
+# dropped before fusion. This is NOT an abstention/confidence gate: real
+# bge-small-en-v1.5 hits on conversational memory reach distances near 0.48,
+# while unanswerable queries overlap the same range. The 0.55 default is
+# calibrated only for the default embedder (BAAI/bge-small-en-v1.5); other
+# embedders use different similarity scales and need their own calibration.
+# "off"/"none" disables the floor.
 def _parse_vector_max_distance(raw: str | None) -> float | None:
     val = (raw or "").strip().lower()
     if val in {"off", "none", "disabled", "false"}:
         return None
     try:
-        return float(val) if val else 0.35
+        return float(val) if val else 0.55
     except ValueError:
-        return 0.35
+        return 0.55
 
 
 def vector_max_distance_from_env() -> float | None:

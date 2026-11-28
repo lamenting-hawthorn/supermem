@@ -198,25 +198,27 @@ async def search(
         obs_list = (
             await _retriever.get_observations(result.obs_ids) if result.obs_ids else []
         )
-        return JSONResponse(
-            {
-                "query": body.query,
-                "source_tier": result.source_tier,
-                "tier_label": {1: "FTS5", 2: "graph", 3: "vector"}.get(
-                    result.source_tier, "none"
-                ),
-                "latency_ms": round(result.latency_ms, 1),
-                "obs_ids": result.obs_ids,
-                "observations": [
-                    {
-                        "id": o.get("id"),
-                        "content": o.get("content", ""),
-                        "type": o.get("type"),
-                    }
-                    for o in obs_list
-                ],
-            }
-        )
+        payload: dict[str, Any] = {
+            "query": body.query,
+            "source_tier": result.source_tier,
+            "tier_label": {1: "FTS5", 2: "graph", 3: "vector"}.get(
+                result.source_tier, "none"
+            ),
+            "latency_ms": round(result.latency_ms, 1),
+            "obs_ids": result.obs_ids,
+            "observations": [
+                {
+                    "id": o.get("id"),
+                    "content": o.get("content", ""),
+                    "type": o.get("type"),
+                }
+                for o in obs_list
+            ],
+        }
+        confidence = result.metadata.get("confidence")
+        if isinstance(confidence, dict):
+            payload["confidence"] = confidence
+        return JSONResponse(payload)
     except Exception as exc:
         raise HTTPException(500, str(exc))
 

@@ -1,9 +1,9 @@
-"""supermem_hybrid adapter — lifecycle-aware hybrid retrieval (RRF fusion).
+"""supermem_hybrid adapter — lifecycle-aware hybrid retrieval.
 
 Exercises the real product path: ``create_vector_manager()`` (auto-select:
-sqlite-vec → chroma → unavailable) feeding ``HybridRetriever``'s RRF fusion
-with post-fusion lifecycle filtering. Skips cleanly when no vector backend
-or embedding provider is available.
+sqlite-vec → chroma → unavailable) feeding ``HybridRetriever``'s configured
+fusion with post-fusion lifecycle filtering. Skips cleanly when no vector
+backend or embedding provider is available.
 """
 
 from __future__ import annotations
@@ -31,8 +31,29 @@ class AdapterUnavailable(RuntimeError):
     """Raised when an adapter cannot run in this environment."""
 
 
+def _apply_bench_max_distance_override() -> float | None:
+    """Apply the benchmark-specific vector-floor override to bound module state.
+
+    Both ``supermem.config`` and ``supermem.storage.vector_sqlite`` must be
+    patched because the latter binds the config constant at import time. The
+    override is intentionally benchmark-local: production behavior still comes
+    from SUPERMEM_VECTOR_MAX_DISTANCE.
+    """
+    floor = os.getenv("SUPERMEM_BENCH_MAX_DISTANCE")
+    if not floor:
+        return None
+    value = float(floor)
+    setattr(_config, "SUPERMEM_VECTOR_MAX_DISTANCE", value)
+    try:
+        import supermem.storage.vector_sqlite as _vs_mod
+    except ImportError:
+        return value
+    setattr(_vs_mod, "SUPERMEM_VECTOR_MAX_DISTANCE", value)
+    return value
+
+
 class SupermemHybridAdapter(SupermemFtsAdapter):
-    """FTS + vector hybrid pipeline via the production RRF fusion path."""
+    """FTS + vector hybrid pipeline via the production configured-fusion path."""
 
     name = "supermem_hybrid"
 
@@ -55,8 +76,9 @@ class SupermemHybridAdapter(SupermemFtsAdapter):
         except ImportError:
             pass
         # Exercise the full product stack: enable the cross-encoder reranker so
-        # the benchmark measures fused-then-reranked retrieval, not just RRF.
-        # Same module-flag convention as SUPERMEM_VECTOR (bound at import).
+        # the benchmark measures fused-then-reranked retrieval, not only the
+        # first-stage fusion ordering. Same module-flag convention as
+        # SUPERMEM_VECTOR (bound at import).
         os.environ["SUPERMEM_RERANKER"] = "true"
         try:
             import supermem.retrieval.rerank as _rerank_mod
@@ -98,18 +120,12 @@ class SupermemHybridAdapter(SupermemFtsAdapter):
             # input_type is a module-level config attr read at call time.
             if os.getenv("SUPERMEM_BENCH_EMBED_INPUT_TYPE") in ("1", "true"):
                 setattr(_config, "SUPERMEM_EMBEDDING_INPUT_TYPE", True)
-            # Remote embedders (nemotron-2048d) run a different cosine scale —
-            # measured hits ~0.6 vs noise ~0.94, so the bge-calibrated 0.35
-            # floor would drop every real hit. Recalibrate the documented knob.
-            floor = os.getenv("SUPERMEM_BENCH_MAX_DISTANCE")
-            if floor:
-                try:
-                    import supermem.storage.vector_sqlite as _vs_mod
-
-                    setattr(_config, "SUPERMEM_VECTOR_MAX_DISTANCE", float(floor))
-                    setattr(_vs_mod, "SUPERMEM_VECTOR_MAX_DISTANCE", float(floor))
-                except ImportError:
-                    pass
+            # Remote embedders can use a different cosine scale, so benchmark
+            # runs recalibrate the floor through SUPERMEM_BENCH_MAX_DISTANCE.
+        # Apply after provider selection and before vector-manager construction.
+        # The explicit benchmark knob is provider-independent and patches both
+        # import-bound module copies of the floor.
+        _apply_bench_max_distance_override()
         _config.SUPERMEM_VECTORS_PATH = workspace / "vectors.db"
         try:
             self._vector = create_vector_manager()

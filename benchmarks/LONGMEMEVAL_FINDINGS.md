@@ -51,12 +51,14 @@ Fixed: legs fetch `max(3*limit, 30)`.
 ### 6. Distance floor cannot carry abstention on this domain
 
 Measured: real evidence at 0.15–0.43; out-of-scope noise at 0.24–0.44 —
-**completely overlapping**. No absolute threshold separates them. The 0.35
-default remains correct for clean corpora; on conversational data it both
-drops real hits and still leaks noise on `_abs` queries. Neither ms-marco
+**completely overlapping**. No absolute threshold separates them. The old 0.35
+default was a clean-corpus calibration; the current 0.55 default is a generous
+recall floor for the default embedder, not an abstention gate. Abstention
+evidence is carried separately in advisory confidence metadata. Neither ms-marco
 nor bge-reranker-base separate cleanly either (hits scored −10, noise +2).
 **Abstention on conversational corpora is a known-hard open item** —
-options: reranker-score gating (imperfect here), or LLM-judged relevance.
+confidence metadata informs the decision, but downstream enforcement remains
+callers' responsibility.
 
 ### 7. Bulk indexing throughput
 
@@ -90,7 +92,7 @@ min) — the residual lever is chunk-count reduction or a stronger runtime.
 | I4 | BGE query prefix | **fixed** | `query_embed` path |
 | I5 | Per-leg k starves fusion | **fixed** | 3× over-fetch |
 | I6 | Slow bulk embed | **fixed (partial)** | batched; CPU-bound remains |
-| I7 | Distance floor ↔ abstention | **open** | needs reranker-score gate or per-domain floor |
+| I7 | Distance floor ↔ abstention | **architecture separated; enforcement open** | carry confidence metadata; callers/evaluators decide how to act |
 | I8 | Reranker off by default in bench | **fixed** | adapter enables it |
 | I9 | **No extraction layer** (raw transcript indexed; every winner extracts facts) | **open — biggest architectural gap** | ingest-time LLM fact extraction (optional, off by default) |
 | I10 | No temporal query handling (`question_date` ↔ `haystack_dates`; +7–11% on 133 temporal cases) | **open** | resolve relative-time phrases / date-filter boost |

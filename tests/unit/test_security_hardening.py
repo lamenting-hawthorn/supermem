@@ -91,7 +91,19 @@ class _WorkerRetriever:
 
     async def search(self, query: str, *, tier_limit: int) -> RetrievalResult:
         self.tier_limits.append(tier_limit)
-        return RetrievalResult(obs_ids=[1], source_tier=1, latency_ms=0.2)
+        return RetrievalResult(
+            obs_ids=[1],
+            source_tier=1,
+            latency_ms=0.2,
+            metadata={
+                "confidence": {
+                    "top_score": 0.7,
+                    "score_margin": None,
+                    "lexical_overlap": 1.0,
+                    "low_confidence": False,
+                }
+            },
+        )
 
     async def get_observations(self, obs_ids: list[int]) -> list[dict[str, object]]:
         return [{"id": 1, "content": "public fact", "type": "note"}]
@@ -333,6 +345,8 @@ def test_worker_asgi_requires_key_and_caps_tier_four(
 
     assert allowed.status_code == 200
     assert allowed.json()["tier_label"] == "FTS5"
+    assert allowed.json()["confidence"]["low_confidence"] is False
+    assert allowed.json()["confidence"]["lexical_overlap"] == 1.0
     assert retriever.tier_limits == [3]
 
     monkeypatch.setattr(worker_app, "SUPERMEM_API_KEY", "")

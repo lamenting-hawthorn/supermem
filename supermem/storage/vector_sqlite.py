@@ -455,8 +455,8 @@ class SqliteVecManager:
         legacy Chroma backend's cosine space. Hits worse than
         ``max_distance`` are dropped — KNN otherwise always returns top-k
         nearest rows, even for out-of-scope queries. ``None`` reads the
-        SUPERMEM_VECTOR_MAX_DISTANCE config (0.35 default); pass
-        ``float("inf")`` to bypass the floor for a single call.
+        SUPERMEM_VECTOR_MAX_DISTANCE config (0.55 default for the default
+        embedder); pass ``float("inf")`` to bypass the floor for a single call.
         """
         if not self.available:
             return []

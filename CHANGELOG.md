@@ -7,8 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Advisory retrieval confidence metadata on hybrid search, MCP `supermem_hybrid`, and Worker `/search`: `top_score`, `score_margin`, `lexical_overlap`, and `low_confidence`. The signals are computed once in the hybrid retriever, never filter or re-rank results, and give callers independent evidence for abstention decisions.
+
 ### Changed
 - Replaced the archived KuzuDB graph backend with an `entity_edges` adjacency table in the authoritative SQLite database, recursive-CTE traversal, and a narrow backend-neutral `GraphStore` seam. Entity edges remain derived state re-extracted from `[[wikilinks]]` when the vault is reindexed, so no Kuzu data migration is required. The first schema upgrade marks existing entity rows dirty so the next vault walk repopulates edges even when file mtimes are unchanged.
+- `SUPERMEM_VECTOR_MAX_DISTANCE` now defaults to a generous 0.55 recall floor for the default bge-small embedder rather than 0.35. The floor is explicitly model-specific recall control, not an abstention/confidence gate; other embedders still require their own calibration and `off` remains supported.
 - Backup and restore now need only the vault plus the main SQLite database for lifecycle and graph state; there is no separate graph database directory.
 - Vault FTS observations now use the configurable `SUPERMEM_MAX_OBS_CHARS` cap (default 65536) instead of a silent hardcoded 4096-character cutoff. Oversized files log entity name and original length; vector chunking continues to use the full privacy-filtered content.
 - Worker `/index/rebuild` now forces a full vault reindex rather than depending on file-mtime dirty checks.

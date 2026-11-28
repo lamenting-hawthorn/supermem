@@ -108,12 +108,20 @@ Query
 ```
 
 **Fusion rule**: FTS and vector search run in parallel and their rankings fuse
-via RRF; graph hits are appended behind the fused ranking; the optional
+with calibrated score interpolation by default (`rrf` remains an opt-in
+fallback); graph hits are appended behind the fused ranking; the optional
 reranker only re-orders the fused set. Candidate IDs are filtered through
 observation lifecycle status **after** fusion, so retracted, expired, or
 deleted memories can never surface no matter how a tier ranked them. Vector
-hits worse than `SUPERMEM_VECTOR_MAX_DISTANCE` (cosine distance, default 0.35)
-are dropped so out-of-scope queries don't return nearest-neighbour noise.
+hits worse than `SUPERMEM_VECTOR_MAX_DISTANCE` (cosine distance, default 0.55
+for the default bge-small embedder) are dropped as a generous recall floor.
+That floor is not an abstention gate: search responses also carry advisory
+`confidence` metadata (`top_score`, `score_margin`, `lexical_overlap`, and
+`low_confidence`) so callers can decide how cautiously to use weak evidence.
+`score_margin` is the gap to the second-best distinct fused source and is null
+when only one exists; `low_confidence` is true only when lexical overlap is
+below 0.15 and the top fused score is below the calibrated content midpoint.
+The metadata never filters or reorders retrieval results.
 
 ---
 
@@ -136,7 +144,7 @@ Use `retract_observation` or `POST /observations/{id}/retract` to mark stale or 
 | Tool | Parameters | Returns | Notes |
 |------|-----------|---------|-------|
 | `use_memory_agent` | `question: str` | Formatted answer | Compatibility name; uses lifecycle-aware tiers 1–3 only |
-| `supermem_hybrid` | `query: str`, `tier_limit: int = 3` | JSON with `obs_ids`, `source_tier`, `latency_ms` | Requests above 3 are capped for every transport; Tier 4 is unavailable |
+| `supermem_hybrid` | `query: str`, `tier_limit: int = 3` | JSON with `obs_ids`, `source_tier`, `latency_ms`, advisory `confidence` | Requests above 3 are capped for every transport; Tier 4 is unavailable |
 | `get_observations` | `ids: list[int]` | JSON array of observation dicts | Fetch full content for specific IDs |
 | `get_timeline` | `obs_id: int`, `window: int = 5` | JSON array of chronological observations | Context around a specific observation |
 | `list_open_tasks` | `days: int = 14`, `limit: int = 20` | JSON with likely unresolved tasks | Local heuristic open-loop inbox inspired by ambient memory tools |
@@ -188,7 +196,7 @@ summaries = await list_day_summaries(days=7)
 | `SUPERMEM_VECTOR` | `false` | Set `true` to enable the vector tier |
 | `SUPERMEM_VECTOR_BACKEND` | `""` (auto) | `sqlite` (default when sqlite-vec installed) \| `chroma` (optional `vector` extra) \| `none` |
 | `SUPERMEM_VECTORS_PATH` | beside `SUPERMEM_DB_PATH` | sqlite-vec store path (`vectors.db`) |
-| `SUPERMEM_VECTOR_MAX_DISTANCE` | `0.35` | Cosine-distance floor for vector hits (`off` disables); calibrated for the default model |
+| `SUPERMEM_VECTOR_MAX_DISTANCE` | `0.55` | Generous cosine-distance recall floor for vector hits (`off` disables); calibrated only for the default bge-small model, not an abstention gate |
 | `SUPERMEM_EMBEDDING_PROVIDER` | `""` (auto) | `fastembed` (default) \| `local-endpoint` (OpenAI-compatible) |
 | `SUPERMEM_EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | Embedding model for the fastembed provider |
 | `SUPERMEM_EMBEDDING_BASE_URL` | `http://localhost:1234/v1` | Base URL for the local-endpoint provider |

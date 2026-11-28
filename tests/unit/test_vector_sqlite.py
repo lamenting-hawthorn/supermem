@@ -6,6 +6,7 @@ no real embeddings, no network, no model downloads.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -62,6 +63,79 @@ def make_manager(path: Path, dim: int = DIM) -> SqliteVecManager:
         db_path=path,
         embedder=(dict(IDENTITY), FakeEmbedder(dim=dim)),
     )
+
+
+def test_vector_max_distance_default_is_generous_bge_recall_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from supermem.config import vector_max_distance_from_env
+
+    monkeypatch.delenv("SUPERMEM_VECTOR_MAX_DISTANCE", raising=False)
+    assert vector_max_distance_from_env() == 0.55
+    monkeypatch.setenv("SUPERMEM_VECTOR_MAX_DISTANCE", "not-a-float")
+    assert vector_max_distance_from_env() == 0.55
+    monkeypatch.setenv("SUPERMEM_VECTOR_MAX_DISTANCE", "off")
+    assert vector_max_distance_from_env() is None
+
+
+def test_benchmark_max_distance_override_patches_config_and_vector_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import supermem.config as config_mod
+    from benchmarks.adapters.supermem_hybrid import (
+        _apply_bench_max_distance_override,
+    )
+
+    # Register restoration of both module-bound copies before the helper mutates
+    # them; the override is process-local benchmark state by design.
+    monkeypatch.setattr(config_mod, "SUPERMEM_VECTOR_MAX_DISTANCE", 0.55)
+    monkeypatch.setattr(vector_sqlite_mod, "SUPERMEM_VECTOR_MAX_DISTANCE", 0.55)
+    monkeypatch.setenv("SUPERMEM_BENCH_MAX_DISTANCE", "0.35")
+
+    assert _apply_bench_max_distance_override() == pytest.approx(0.35)
+    assert config_mod.SUPERMEM_VECTOR_MAX_DISTANCE == pytest.approx(0.35)
+    assert vector_sqlite_mod.SUPERMEM_VECTOR_MAX_DISTANCE == pytest.approx(0.35)
+
+
+@pytest.mark.asyncio
+async def test_generous_floor_admits_weak_but_real_hit_dropped_by_035(
+    enabled: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A distance-0.48 hit survives the recall floor but not the old 0.35 floor."""
+
+    class WeakHitEmbedder:
+        dim = 2
+
+        def __call__(self, input: Any) -> list[list[float]]:  # noqa: A002
+            out: list[list[float]] = []
+            for text in input:
+                if text == "recall probe":
+                    out.append([1.0, 0.0])
+                elif text == "weakly related camera memory":
+                    # Unit vector with cosine similarity 0.52 to the query:
+                    # cosine distance 0.48, inside the generous recall band.
+                    out.append([0.52, math.sqrt(1.0 - 0.52**2)])
+                else:
+                    out.append([0.0, 1.0])
+            return out
+
+    mgr = SqliteVecManager(
+        db_path=tmp_path / "vectors.db",
+        embedder=(dict(IDENTITY), WeakHitEmbedder()),
+    )
+    mgr.init()
+    await mgr.upsert_chunks(
+        ["weakly related camera memory"], obs_id=1, source_uri="weak.md"
+    )
+    await mgr.upsert_chunks(["orthogonal noise"], obs_id=2, source_uri="noise.md")
+
+    hits = await mgr.search("recall probe", limit=5, max_distance=0.35)
+    assert hits == []
+
+    monkeypatch.setattr(vector_sqlite_mod, "SUPERMEM_VECTOR_MAX_DISTANCE", 0.55)
+    hits = await mgr.search("recall probe", limit=5)
+    assert [oid for oid, _dist in hits] == [1]
+    assert hits[0][1] == pytest.approx(0.48, abs=1e-5)
 
 
 def test_default_path_reads_mutable_config_at_construction(
@@ -235,7 +309,7 @@ async def test_search_respects_distance_floor(
     hits = await mgr.search("camera", limit=5, max_distance=1.5)
     assert [oid for oid, _ in hits] == [1, 2]
 
-    # Default comes from the module config (0.35 default → drops distance-1).
+    # Default comes from the module config; a 0.35 override drops distance-1.
     monkeypatch.setattr(vector_sqlite_mod, "SUPERMEM_VECTOR_MAX_DISTANCE", 0.35)
     hits = await mgr.search("camera", limit=5)
     assert [oid for oid, _ in hits] == [1]

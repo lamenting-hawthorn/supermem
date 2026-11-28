@@ -71,8 +71,9 @@ away. The first honest baseline establishes the comparison.
   `benchmarks/harness_types.py`; mutations ordered in `manifest.json`.
 - `datasets/paraphrase-local/` — paraphrase-recall probe: 8 positive cases
   whose queries share zero salient tokens with the target source (lexical
-  retrieval cannot match), plus 2 abstention cases stressing the vector
-  distance floor.
+  retrieval cannot match), plus 2 abstention cases measuring unanswerable-query
+  retrieval leakage. The vector floor is recall control; confidence metadata is
+  the separate abstention signal.
 - `datasets/longmemeval-subset/` — generated (not committed) via
   `longmemeval_convert`: per-session source files + evidence needles from
   `answer_session_ids`.

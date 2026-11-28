@@ -26,6 +26,10 @@ from supermem.config import SUPERMEM_MAX_RETRIEVAL_TIER, fusion_mode_from_env
 from supermem.core.retriever import RetrievalResult
 from supermem.core.vector_store import VectorStore
 from supermem.logging import get_logger
+from supermem.retrieval.confidence import (
+    SCORE_INTERP_CONFIDENCE_MIDPOINT,
+    confidence_metadata,
+)
 from supermem.retrieval.temporal import TemporalRetriever
 from supermem.storage.database import allowed_sensitivities
 
@@ -61,6 +65,20 @@ class _LifecycleKwargs(TypedDict):
     max_sensitivity: str | None
 
 
+def _rrf_score_details(
+    *ranked_lists: list[int],
+) -> tuple[dict[int, float], dict[int, int]]:
+    """Compute RRF scores and deterministic first-seen tie-break positions."""
+    scores: dict[int, float] = {}
+    first_seen: dict[int, int] = {}
+    for ranked in ranked_lists:
+        for rank, obs_id in enumerate(ranked, start=1):
+            if obs_id not in first_seen:
+                first_seen[obs_id] = len(first_seen)
+            scores[obs_id] = scores.get(obs_id, 0.0) + 1.0 / (RRF_K + rank)
+    return scores, first_seen
+
+
 def rrf_fuse(*ranked_lists: list[int]) -> list[int]:
     """Fuse ranked id-lists with Reciprocal Rank Fusion.
 
@@ -69,14 +87,52 @@ def rrf_fuse(*ranked_lists: list[int]) -> list[int]:
     ties break deterministically by first-seen order across the lists
     in call order.
     """
-    scores: dict[int, float] = {}
-    first_seen: dict[int, int] = {}
-    for ranked in ranked_lists:
-        for rank, obs_id in enumerate(ranked, start=1):
-            if obs_id not in first_seen:
-                first_seen[obs_id] = len(first_seen)
-            scores[obs_id] = scores.get(obs_id, 0.0) + 1.0 / (RRF_K + rank)
+    scores, first_seen = _rrf_score_details(*ranked_lists)
     return sorted(scores, key=lambda oid: (-scores[oid], first_seen[oid]))
+
+
+def _score_interpolation_details(
+    fts_scored: list[tuple[int, float]],
+    vec_scored: list[tuple[int, float]],
+    *,
+    fts_weight: float = 0.20,
+    vec_weight: float = 0.80,
+    time_scored: list[tuple[int, float]] | None = None,
+    time_weight: float = 0.08,
+) -> tuple[dict[int, float], dict[int, float], dict[int, int]]:
+    """Compute ordering scores, content-only topical scores, and tie-breaks.
+
+    ``combined`` drives ordering and includes the bounded time boost;
+    ``topical`` excludes it so confidence gating measures only topical
+    evidence — a weak disjoint hit must not escape ``low_confidence`` just
+    because the query happened to mention a time window.
+    """
+    best_bm25 = max((s for _, s in fts_scored), default=0.0)
+    bm25_conf = min(best_bm25, 1.0) if best_bm25 > 0 else 0.0
+    fts_norm = (
+        {oid: (s / best_bm25) * bm25_conf for oid, s in fts_scored}
+        if best_bm25 > 0
+        else {}
+    )
+    vec_norm = {oid: max(0.0, min(1.0, s)) for oid, s in vec_scored}
+    time_norm = {oid: max(0.0, min(1.0, s)) for oid, s in (time_scored or [])}
+
+    first_seen: dict[int, int] = {}
+    for scored in (fts_scored, vec_scored, time_scored or []):
+        for oid, _score in scored:
+            if oid not in first_seen:
+                first_seen[oid] = len(first_seen)
+
+    topical = {
+        oid: vec_weight * vec_norm.get(oid, 0.0) + fts_weight * fts_norm.get(oid, 0.0)
+        for oid in first_seen
+    }
+    combined = {
+        oid: topical[oid]
+        + (time_weight * time_norm.get(oid, 0.0) if time_scored else 0.0)
+        for oid in first_seen
+    }
+    return combined, topical, first_seen
 
 
 def score_interpolate(
@@ -96,28 +152,14 @@ def score_interpolate(
     they are clamped rather than rank-flattened. The exact formulas are
     intentionally simple and deterministic for benchmark reproducibility.
     """
-    best_bm25 = max((s for _, s in fts_scored), default=0.0)
-    bm25_conf = min(best_bm25, 1.0) if best_bm25 > 0 else 0.0
-    fts_norm = (
-        {oid: (s / best_bm25) * bm25_conf for oid, s in fts_scored}
-        if best_bm25 > 0
-        else {}
+    combined, _topical, first_seen = _score_interpolation_details(
+        fts_scored,
+        vec_scored,
+        fts_weight=fts_weight,
+        vec_weight=vec_weight,
+        time_scored=time_scored,
+        time_weight=time_weight,
     )
-    vec_norm = {oid: max(0.0, min(1.0, s)) for oid, s in vec_scored}
-    time_norm = {oid: max(0.0, min(1.0, s)) for oid, s in (time_scored or [])}
-
-    first_seen: dict[int, int] = {}
-    for scored in (fts_scored, vec_scored, time_scored or []):
-        for oid, _score in scored:
-            if oid not in first_seen:
-                first_seen[oid] = len(first_seen)
-
-    combined = {
-        oid: vec_weight * vec_norm.get(oid, 0.0)
-        + fts_weight * fts_norm.get(oid, 0.0)
-        + (time_weight * time_norm.get(oid, 0.0) if time_scored else 0.0)
-        for oid in first_seen
-    }
     return sorted(first_seen, key=lambda oid: (-combined[oid], first_seen[oid]))
 
 
@@ -198,16 +240,19 @@ class HybridRetriever:
             enable_time_channel,
             **lifecycle,
         )
-        fused_ids = self._fuse_candidates(
+        fts_scored = _scored_pairs(r1)
+        vec_scored = _scored_pairs(r3)
+        fused_ids, fusion_scores, topical_scores = self._fuse_candidates(
             resolved_fusion,
-            _scored_pairs(r1),
-            _scored_pairs(r3),
+            fts_scored,
+            vec_scored,
             r1_ids,
             r3_ids,
             time_scored,
         )
         fused_ids = await self._active_ids(fused_ids, **lifecycle)
         fused_ids, rerank_applied = await self._rerank_fused(query, fused_ids)
+        content_ranked_ids = list(fused_ids)
         fused_ids, graph_added = await self._enrich_with_graph(
             fused_ids, search_mode, tier_limit, limit, **lifecycle
         )
@@ -219,6 +264,25 @@ class HybridRetriever:
         metadata: dict[str, Any] = {}
         if time_window is not None:
             metadata["time_window"] = [time_window[0], time_window[1]]
+        fts_channel_active = search_mode in ("hybrid", "fts_only", "fts_vector")
+        vector_channel_active = (
+            search_mode in ("hybrid", "vector_only", "fts_vector")
+            and tier_limit >= 3
+            and self._vector.available
+        )
+        metadata["confidence"] = await self._confidence_metadata(
+            query,
+            final_ids,
+            content_ranked_ids,
+            fusion_scores,
+            topical_scores,
+            resolved_fusion,
+            rrf_channel_count=(
+                int(fts_channel_active)
+                + int(vector_channel_active)
+                + int(bool(time_scored))
+            ),
+        )
         return self._build(
             final_ids,
             highest_tier,
@@ -358,18 +422,31 @@ class HybridRetriever:
         r1_ids: list[int],
         r3_ids: list[int],
         time_scored: list[tuple[int, float]],
-    ) -> list[int]:
-        """Dispatch calibrated interpolation or reciprocal-rank fusion."""
+    ) -> tuple[list[int], dict[int, float], dict[int, float]]:
+        """Dispatch fusion: ordering, ordering scores, and topical scores.
+
+        Score maps are metadata only; ordering remains exactly the selected
+        fusion algorithm's ordering. ``topical`` excludes the time channel so
+        confidence gating reflects content evidence only. RRF has no separate
+        time-free scale, so its topical map is the ordering map itself.
+        """
         if resolved_fusion == "score_interp":
-            return score_interpolate(
+            scores, topical, first_seen = _score_interpolation_details(
                 fts_scored,
                 vec_scored,
                 time_scored=time_scored or None,
             )
-        ranked_lists = [r1_ids, r3_ids]
-        if time_scored:
-            ranked_lists.append([oid for oid, _score in time_scored])
-        return rrf_fuse(*ranked_lists)
+        else:
+            ranked_lists = [r1_ids, r3_ids]
+            if time_scored:
+                ranked_lists.append([oid for oid, _score in time_scored])
+            scores, first_seen = _rrf_score_details(*ranked_lists)
+            topical = scores
+        return (
+            sorted(first_seen, key=lambda oid: (-scores[oid], first_seen[oid])),
+            scores,
+            topical,
+        )
 
     async def _enrich_with_graph(
         self,
@@ -417,6 +494,89 @@ class HybridRetriever:
             if len(graph_added) >= remaining:
                 break
         return fused_ids + graph_added, graph_added
+
+    async def _confidence_metadata(
+        self,
+        query: str,
+        final_ids: list[int],
+        content_ranked_ids: list[int],
+        fusion_scores: dict[int, float],
+        topical_scores: dict[int, float],
+        resolved_fusion: str,
+        *,
+        rrf_channel_count: int,
+    ) -> dict[str, Any]:
+        """Compute advisory confidence signals without affecting recall.
+
+        Fusion candidates are already deduplicated observation/source IDs, so
+        distinct scored IDs are distinct sources for margin purposes. With one
+        candidate the margin is null rather than a fake perfect 1.0. The margin
+        is the nonnegative gap between the two best fusion scores, independent
+        of optional reranker ordering or result truncation — it describes the
+        strength of evidence separation in the fused candidate set, not the
+        returned top/second pair. ``top_score`` is the content-only topical
+        score of the returned-first result; ``fusion_score`` is the ordering
+        score including any time-channel boost. Empty searches use the explicit
+        zero-evidence sentinel ``top_score=0.0, lexical_overlap=0.0,
+        low_confidence=True``.
+        """
+        if resolved_fusion == "rrf":
+            # The best possible RRF score is first place in every participating
+            # channel: channel_count / (RRF_K + 1). Use half that achievable
+            # range as the weak-evidence midpoint for this rank-based mode.
+            channel_count = max(1, rrf_channel_count)
+            score_midpoint = (channel_count / (RRF_K + 1)) / 2.0
+        else:
+            # score_interp's content evidence is calibrated to 0.80 vector +
+            # 0.20 FTS = 1.0. Its midpoint is 0.5; the optional 0.08 time boost
+            # is temporal supporting evidence, not part of the topical range.
+            score_midpoint = SCORE_INTERP_CONFIDENCE_MIDPOINT
+
+        if not final_ids:
+            return confidence_metadata(
+                query=query,
+                top_text="",
+                top_score=0.0,
+                score_margin=None,
+                score_midpoint=score_midpoint,
+            )
+
+        top_id = final_ids[0]
+        top_score = float(fusion_scores.get(top_id, 0.0))
+        topical_score = float(topical_scores.get(top_id, 0.0))
+        distinct_scores = sorted(
+            (
+                float(fusion_scores[oid])
+                for oid in content_ranked_ids
+                if oid in fusion_scores
+            ),
+            reverse=True,
+        )
+        margin = (
+            distinct_scores[0] - distinct_scores[1]
+            if len(distinct_scores) >= 2
+            else None
+        )
+
+        top_text = ""
+        try:
+            rows = await self.get_observations([top_id])
+            if rows:
+                top_text = str(rows[0].get("content", ""))
+        except Exception as exc:
+            # Confidence is advisory metadata; a provenance/content lookup
+            # failure must never turn an otherwise successful search into an
+            # error. Missing text simply means no lexical evidence.
+            log.warning("confidence_top_fetch_failed", obs_id=top_id, error=str(exc))
+
+        return confidence_metadata(
+            query=query,
+            top_text=top_text,
+            top_score=topical_score,
+            score_margin=margin,
+            score_midpoint=score_midpoint,
+            fusion_score=top_score,
+        )
 
     @staticmethod
     def _attribute_tiers(
