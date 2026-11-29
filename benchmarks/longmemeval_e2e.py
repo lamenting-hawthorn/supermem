@@ -435,12 +435,18 @@ class OpenAICompatibleJudge:
         api_key: str,
         model: str,
         timeout_s: float = 60.0,
+        extra_headers: dict[str, str] | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> None:
+        from supermem.retrieval.verifier import default_provider_headers
+
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._model = model
         self._timeout_s = float(timeout_s)
+        self._extra_headers = default_provider_headers(
+            self._base_url, extra_headers=extra_headers
+        )
         self._client = client
 
     async def __call__(self, prediction: dict[str, Any]) -> JudgeOutput:
@@ -449,20 +455,31 @@ class OpenAICompatibleJudge:
             "model": self._model,
             "messages": messages,
             "temperature": 0.0,
-            "max_tokens": 32,
+            "max_tokens": 512,
         }
-        headers: dict[str, str] = {"Content-Type": "application/json"}
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            **self._extra_headers,
+        }
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
         url = f"{self._base_url}/chat/completions"
         if self._client is not None:
-            response = await self._client.post(url, json=payload, headers=headers)
+            response = await self._client.post(
+                url, json=payload, headers=headers, timeout=self._timeout_s
+            )
         else:
             async with httpx.AsyncClient(timeout=self._timeout_s) as client:
                 response = await client.post(url, json=payload, headers=headers)
 
-        response.raise_for_status()
+        if response.is_error:
+            detail = (response.text or "").strip()[:300]
+            raise httpx.HTTPStatusError(
+                f"Judge HTTP {response.status_code} from {url}: {detail}",
+                request=response.request,
+                response=response,
+            )
         body = response.json()
         choices = body.get("choices") or []
         raw_content = ""
