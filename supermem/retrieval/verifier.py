@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from urllib.parse import urlparse
 
 import httpx
 
@@ -36,15 +38,16 @@ _CODE_FENCE_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
-_SYSTEM_PROMPT = """You are a strict, evidence-grounded memory reader and answerability verifier.
+_SYSTEM_PROMPT = """You are an evidence-grounded memory reader and answerability verifier.
 
 Rules:
-1. Answer ONLY using facts explicitly stated in the provided memory excerpts. Never rely on outside knowledge or guess missing details.
-2. Each memory excerpt includes an observation ID (`obs_id`) and may include a UTC timestamp (`observed_at`) and source ID. Respect chronological belief updates: if a later dated memory supersedes or updates an earlier conflicting fact, use the latest fact.
-3. For temporal questions, compute relative dates/durations carefully using the memory timestamps and the Question Date (if provided).
-4. Treat the advisory retrieval confidence block (`low_confidence`, `missing_focal_terms`) as a signal to double-check carefully. If the requested entity, attribute, count, duration, or preference is NOT explicitly supported by the memories, you MUST abstain rather than guessing or extrapolating.
-5. When abstaining, set `"answerable": false` and `"answer": "I don't have enough information in memory to answer that."` (or `null`).
-6. Respond with a single valid JSON object matching this exact schema and nothing else:
+1. For factual recall questions, answer ONLY using facts explicitly stated in the provided memory excerpts. Never guess missing entities, dates, counts, names, or durations.
+2. For open-ended recommendation, suggestion, or advice queries (e.g. "recommend a movie", "suggest accessories for my setup", "suggest a hotel", "any tips for..."), check whether the memories reveal relevant user preferences, gear, tastes, constraints, location, or background. If they do, set `"answerable": true` and give a concise, personalized recommendation explicitly grounded in those retrieved user preferences and constraints.
+3. Each memory excerpt includes an observation ID (`obs_id`) and may include a UTC timestamp (`observed_at`) and source ID. Respect chronological belief updates: if a later dated memory supersedes or updates an earlier conflicting fact, use the latest fact.
+4. For temporal questions, compute relative dates/durations carefully using the memory timestamps and the Question Date (if provided).
+5. Treat the advisory retrieval confidence block (`low_confidence`, `missing_focal_terms`) as a signal to double-check carefully. On factual recall questions, if the specific requested entity, attribute, count, date, or duration is NOT explicitly stated in the memories, you MUST abstain rather than guessing or extrapolating.
+6. When abstaining, set `"answerable": false` and `"answer": "I don't have enough information in memory to answer that."` (or `null`).
+7. Respond with a single valid JSON object matching this exact schema and nothing else:
 {"answerable": true | false, "answer": string | null, "reason": string, "evidence_ids": [int, ...]}
 """
 
@@ -253,6 +256,25 @@ def parse_verification_response(
     )
 
 
+def default_provider_headers(
+    base_url: str,
+    *,
+    session_id: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build provider-specific default headers (e.g. OpenCode Go session affinity)."""
+    headers: dict[str, str] = {}
+    host = (urlparse(base_url).hostname or "").lower()
+    if host == "opencode.ai" or host.endswith(".opencode.ai"):
+        headers["x-opencode-session"] = (
+            session_id or f"supermem-{uuid.uuid4().hex[:16]}"
+        )
+        headers["x-opencode-client"] = "supermem"
+    if extra_headers:
+        headers.update(extra_headers)
+    return headers
+
+
 class OpenAICompatibleVerifier:
     """Lightweight async HTTP verifier for OpenAI / OpenRouter / vLLM / MLX endpoints."""
 
@@ -264,8 +286,9 @@ class OpenAICompatibleVerifier:
         model: str | None = None,
         timeout_s: float = 60.0,
         temperature: float = 0.0,
-        max_tokens: int = 512,
+        max_tokens: int = 2048,
         use_json_mode: bool = True,
+        extra_headers: dict[str, str] | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self._base_url = (base_url or verifier_base_url_from_env()).rstrip("/")
@@ -275,6 +298,12 @@ class OpenAICompatibleVerifier:
         self._temperature = float(temperature)
         self._max_tokens = int(max_tokens)
         self._use_json_mode = bool(use_json_mode)
+        self._session_id = f"supermem-{uuid.uuid4().hex[:16]}"
+        self._extra_headers = default_provider_headers(
+            self._base_url,
+            session_id=self._session_id,
+            extra_headers=extra_headers,
+        )
         self._client = client
 
     @property
@@ -316,20 +345,40 @@ class OpenAICompatibleVerifier:
         if self._use_json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        headers: dict[str, str] = {"Content-Type": "application/json"}
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            **self._extra_headers,
+        }
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
         url = f"{self._base_url}/chat/completions"
-        if self._client is not None:
-            response = await self._client.post(
-                url, json=payload, headers=headers, timeout=self._timeout_s
-            )
-        else:
-            async with httpx.AsyncClient(timeout=self._timeout_s) as client:
-                response = await client.post(url, json=payload, headers=headers)
 
-        response.raise_for_status()
+        async def _post(body_payload: dict[str, Any]) -> httpx.Response:
+            if self._client is not None:
+                return await self._client.post(
+                    url, json=body_payload, headers=headers, timeout=self._timeout_s
+                )
+            async with httpx.AsyncClient(timeout=self._timeout_s) as client:
+                return await client.post(url, json=body_payload, headers=headers)
+
+        response = await _post(payload)
+        if response.status_code == 400 and "response_format" in payload:
+            # Many OpenAI-compatible gateways reject response_format=json_object
+            # on open-weight or reasoning models; retry once without it since
+            # parse_verification_response already extracts JSON from plain text.
+            fallback_payload = {
+                k: v for k, v in payload.items() if k != "response_format"
+            }
+            response = await _post(fallback_payload)
+
+        if response.is_error:
+            detail = (response.text or "").strip()[:300]
+            raise httpx.HTTPStatusError(
+                f"Verifier HTTP {response.status_code} from {url}: {detail}",
+                request=response.request,
+                response=response,
+            )
         body = response.json()
 
         choices = body.get("choices") or []
