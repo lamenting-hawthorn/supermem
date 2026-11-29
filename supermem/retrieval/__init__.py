@@ -5,6 +5,12 @@ from supermem.retrieval.graph import GraphRetriever
 from supermem.retrieval.vector import VectorRetriever
 from supermem.retrieval.temporal import TemporalRetriever
 from supermem.retrieval.hybrid import HybridRetriever
+from supermem.retrieval.verifier import (
+    AnswerabilityVerifier,
+    OpenAICompatibleVerifier,
+    VerificationResult,
+    verify_retrieval,
+)
 
 __all__ = [
     "FTSRetriever",
@@ -12,4 +18,8 @@ __all__ = [
     "VectorRetriever",
     "TemporalRetriever",
     "HybridRetriever",
+    "AnswerabilityVerifier",
+    "OpenAICompatibleVerifier",
+    "VerificationResult",
+    "verify_retrieval",
 ]

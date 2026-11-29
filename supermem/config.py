@@ -326,6 +326,42 @@ def preference_boost_enabled_from_env() -> bool:
     return _bool_env("SUPERMEM_PREFERENCE_BOOST", True)
 
 
+# Opt-in LLM answerability verifier (OFF by default). Keeps HybridRetriever.search()
+# pure retrieval with zero LLM latency; callers invoke verify_retrieval() explicitly.
+SUPERMEM_ANSWER_VERIFIER: bool = _bool_env("SUPERMEM_ANSWER_VERIFIER", False)
+
+
+def answer_verifier_enabled_from_env() -> bool:
+    return _bool_env("SUPERMEM_ANSWER_VERIFIER", False)
+
+
+def verifier_api_key_from_env() -> str:
+    """Resolve API key for OpenAICompatibleVerifier (OpenRouter first, then OpenAI)."""
+    return (
+        os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
+    ).strip()
+
+
+def verifier_base_url_from_env() -> str:
+    """Resolve OpenAI-compatible base URL for the answerability verifier."""
+    explicit = os.getenv("SUPERMEM_VERIFIER_BASE_URL", "").strip()
+    if explicit:
+        return explicit
+    if os.getenv("OPENROUTER_API_KEY"):
+        return os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").strip()
+    return os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip()
+
+
+def verifier_model_from_env() -> str:
+    """Resolve default model ID for the answerability verifier."""
+    explicit = os.getenv("SUPERMEM_VERIFIER_MODEL", "").strip()
+    if explicit:
+        return explicit
+    if os.getenv("OPENROUTER_API_KEY"):
+        return "openai/gpt-4.1-mini"
+    return "gpt-4o-mini"
+
+
 # ── Logging ───────────────────────────────────────────────────────────────────
 # Consumed once by supermem/logging.py at import time, matching its previous
 # inline reads exactly.
