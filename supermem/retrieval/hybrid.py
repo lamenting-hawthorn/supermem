@@ -22,13 +22,23 @@ import inspect
 import time
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from supermem.config import SUPERMEM_MAX_RETRIEVAL_TIER, fusion_mode_from_env
+from supermem.config import (
+    SUPERMEM_MAX_RETRIEVAL_TIER,
+    fusion_mode_from_env,
+    preference_boost_enabled_from_env,
+)
 from supermem.core.retriever import RetrievalResult
 from supermem.core.vector_store import VectorStore
 from supermem.logging import get_logger
 from supermem.retrieval.confidence import (
     SCORE_INTERP_CONFIDENCE_MIDPOINT,
     confidence_metadata,
+)
+from supermem.retrieval.preference import (
+    PREFERENCE_BOOST_WEIGHT,
+    is_preference_query,
+    preference_cue_score,
+    sharpen_preference_query,
 )
 from supermem.retrieval.temporal import TemporalRetriever
 from supermem.storage.database import allowed_sensitivities
@@ -179,6 +189,28 @@ def _scored_pairs(result: RetrievalResult) -> list[tuple[int, float]]:
     return pairs
 
 
+def _merge_scored_legs(
+    primary: list[tuple[int, float]],
+    secondary: list[tuple[int, float]],
+) -> tuple[list[int], list[tuple[int, float]]]:
+    """Merge two scored candidate lists taking max score per obs_id.
+
+    Preserves all recall from both legs and breaks score ties deterministically
+    by first-seen order (primary before secondary).
+    """
+    best: dict[int, float] = {}
+    first_seen: dict[int, int] = {}
+    for leg in (primary, secondary):
+        for oid, score in leg:
+            if oid not in first_seen:
+                first_seen[oid] = len(first_seen)
+                best[oid] = score
+            elif score > best[oid]:
+                best[oid] = score
+    ordered = sorted(first_seen, key=lambda oid: (-best[oid], first_seen[oid]))
+    return ordered, [(oid, best[oid]) for oid in ordered]
+
+
 class HybridRetriever:
     """Fuses the supported lifecycle-aware retrieval tiers."""
 
@@ -227,11 +259,35 @@ class HybridRetriever:
             "max_sensitivity": max_sensitivity,
         }
 
-        r1, r3 = await self._dispatch_content_tiers(
-            query, search_mode, tier_limit, leg_limit, **lifecycle
+        pref_query = preference_boost_enabled_from_env() and is_preference_query(query)
+        sharpened_query = sharpen_preference_query(query) if pref_query else query
+        run_sharpened = (
+            pref_query and sharpened_query.strip().lower() != query.strip().lower()
         )
-        r1_ids = list(r1.obs_ids)
-        r3_ids = list(r3.obs_ids)
+        if run_sharpened:
+            (r1, r3), (r1_sharp, r3_sharp) = await asyncio.gather(
+                self._dispatch_content_tiers(
+                    query, search_mode, tier_limit, leg_limit, **lifecycle
+                ),
+                self._dispatch_content_tiers(
+                    sharpened_query, search_mode, tier_limit, leg_limit, **lifecycle
+                ),
+            )
+            r1_ids, fts_scored = _merge_scored_legs(
+                _scored_pairs(r1), _scored_pairs(r1_sharp)
+            )
+            r3_ids, vec_scored = _merge_scored_legs(
+                _scored_pairs(r3), _scored_pairs(r3_sharp)
+            )
+        else:
+            r1, r3 = await self._dispatch_content_tiers(
+                query, search_mode, tier_limit, leg_limit, **lifecycle
+            )
+            r1_ids = list(r1.obs_ids)
+            r3_ids = list(r3.obs_ids)
+            fts_scored = _scored_pairs(r1)
+            vec_scored = _scored_pairs(r3)
+
         time_scored, time_window = await self._collect_time_channel(
             query,
             search_mode,
@@ -240,8 +296,6 @@ class HybridRetriever:
             enable_time_channel,
             **lifecycle,
         )
-        fts_scored = _scored_pairs(r1)
-        vec_scored = _scored_pairs(r3)
         fused_ids, fusion_scores, topical_scores = self._fuse_candidates(
             resolved_fusion,
             fts_scored,
@@ -251,6 +305,10 @@ class HybridRetriever:
             time_scored,
         )
         fused_ids = await self._active_ids(fused_ids, **lifecycle)
+        if pref_query and fused_ids:
+            fused_ids = await self._apply_preference_boost(
+                fused_ids, fusion_scores, resolved_fusion, leg_limit
+            )
         fused_ids, rerank_applied = await self._rerank_fused(query, fused_ids)
         content_ranked_ids = list(fused_ids)
         fused_ids, graph_added = await self._enrich_with_graph(
@@ -262,6 +320,8 @@ class HybridRetriever:
             final_ids, r1_ids, r3_ids, time_scored, graph_added, rerank_applied
         )
         metadata: dict[str, Any] = {}
+        if pref_query:
+            metadata["preference_query"] = True
         if time_window is not None:
             metadata["time_window"] = [time_window[0], time_window[1]]
         fts_channel_active = search_mode in ("hybrid", "fts_only", "fts_vector")
@@ -441,7 +501,7 @@ class HybridRetriever:
             if time_scored:
                 ranked_lists.append([oid for oid, _score in time_scored])
             scores, first_seen = _rrf_score_details(*ranked_lists)
-            topical = scores
+            topical = dict(scores)
         return (
             sorted(first_seen, key=lambda oid: (-scores[oid], first_seen[oid])),
             scores,
@@ -633,6 +693,48 @@ class HybridRetriever:
     async def get_timeline(self, obs_id: int, window: int = 5) -> list[dict]:
         """Chronological context around an observation."""
         return await self._db.get_timeline(obs_id, window)
+
+    async def _apply_preference_boost(
+        self,
+        fused_ids: list[int],
+        fusion_scores: dict[int, float],
+        resolved_fusion: str,
+        cap: int,
+    ) -> list[int]:
+        """Add a small bounded boost to preference-rich candidates.
+
+        Mutates ``fusion_scores`` for ordering only; ``topical_scores`` is left
+        untouched so advisory confidence gating remains purely topical.
+        """
+        candidates = fused_ids[:cap]
+        try:
+            records = await self.get_observations(candidates)
+        except Exception as exc:
+            log.warning("preference_boost_fetch_failed", error=str(exc))
+            return fused_ids
+
+        scale = (
+            PREFERENCE_BOOST_WEIGHT
+            if resolved_fusion == "score_interp"
+            else PREFERENCE_BOOST_WEIGHT / (RRF_K + 1)
+        )
+        boosted_any = False
+        for row in records:
+            oid = int(row["id"])
+            cue = preference_cue_score(
+                str(row.get("content", "")),
+                obs_type=row.get("type"),
+            )
+            if cue > 0.0:
+                fusion_scores[oid] = fusion_scores.get(oid, 0.0) + scale * cue
+                boosted_any = True
+        if not boosted_any:
+            return fused_ids
+        order_index = {oid: idx for idx, oid in enumerate(fused_ids)}
+        return sorted(
+            fused_ids,
+            key=lambda oid: (-fusion_scores.get(oid, 0.0), order_index[oid]),
+        )
 
     async def _rerank_fused(
         self, query: str, fused_ids: list[int]

@@ -21,11 +21,16 @@ from pathlib import Path
 from typing import Any
 
 from supermem.capture.fact_extractor import FactExtractor, invoke_fact_extractor
+from supermem.capture.preference_extractor import (
+    PreferenceExtractor,
+    extract_preferences,
+)
 from supermem.capture.relative_dates import resolve_relative_dates
 from supermem.config import (
     auto_related_edges_enabled_from_env,
     exact_dedup_enabled_from_env,
     fact_extraction_enabled_from_env,
+    preference_extraction_enabled_from_env,
     resolve_relative_dates_enabled_from_env,
     semantic_dedup_enabled_from_env,
 )
@@ -100,6 +105,7 @@ class MemoryStores:
         if (
             resolve_relative_dates_enabled_from_env()
             or fact_extraction_enabled_from_env()
+            or preference_extraction_enabled_from_env()
         ):
             reference_ts = await self.db.reference_timestamp_for_write(
                 session_id=session_id,
@@ -294,7 +300,7 @@ class MemoryStores:
                             slot_key=fact.slot_key,
                             session_id=session_id,
                             tool_name=tool_name,
-                            obs_type="fact",
+                            obs_type=fact.obs_type,
                             source_id=str(new_id),
                             observed_at=(
                                 fact.observed_at
@@ -308,6 +314,46 @@ class MemoryStores:
                         fact_ids.append(int(fact_result["obs_id"]))
                     except Exception as exc:
                         log.warning("fact_write_failed", obs_id=new_id, error=str(exc))
+
+        if (
+            preference_extraction_enabled_from_env()
+            and obs_type == "observation"
+            and not (
+                fact_extraction_enabled_from_env()
+                and isinstance(self.fact_extractor, PreferenceExtractor)
+            )
+        ):
+            try:
+                assert reference_ts is not None
+                prefs = extract_preferences(content, reference_ts)
+            except Exception as exc:
+                log.warning(
+                    "preference_extraction_failed", obs_id=new_id, error=str(exc)
+                )
+            else:
+                for pref in prefs:
+                    try:
+                        pref_result = await self.write_observation_with_revision(
+                            pref.text,
+                            slot_key=pref.slot_key,
+                            session_id=session_id,
+                            tool_name=tool_name,
+                            obs_type=pref.obs_type,
+                            source_id=str(new_id),
+                            observed_at=(
+                                pref.observed_at
+                                if pref.observed_at is not None
+                                else reference_ts
+                            ),
+                            confidence=confidence,
+                            trust_level=trust_level,
+                            sensitivity=sensitivity,
+                        )
+                        fact_ids.append(int(pref_result["obs_id"]))
+                    except Exception as exc:
+                        log.warning(
+                            "preference_write_failed", obs_id=new_id, error=str(exc)
+                        )
 
         return {
             "obs_id": new_id,

@@ -230,6 +230,9 @@ SUPERMEM_AUTO_RELATED_EDGES: bool = _bool_env("SUPERMEM_AUTO_RELATED_EDGES", Tru
 SUPERMEM_EXACT_DEDUP: bool = _bool_env("SUPERMEM_EXACT_DEDUP", True)
 SUPERMEM_SEMANTIC_DEDUP: bool = _bool_env("SUPERMEM_SEMANTIC_DEDUP", False)
 SUPERMEM_FACT_EXTRACTION: bool = _bool_env("SUPERMEM_FACT_EXTRACTION", False)
+SUPERMEM_PREFERENCE_EXTRACTION: bool = _bool_env(
+    "SUPERMEM_PREFERENCE_EXTRACTION", False
+)
 
 
 def resolve_relative_dates_enabled_from_env() -> bool:
@@ -250,6 +253,10 @@ def semantic_dedup_enabled_from_env() -> bool:
 
 def fact_extraction_enabled_from_env() -> bool:
     return _bool_env("SUPERMEM_FACT_EXTRACTION", False)
+
+
+def preference_extraction_enabled_from_env() -> bool:
+    return _bool_env("SUPERMEM_PREFERENCE_EXTRACTION", False)
 
 
 # ── Agent / sandbox ───────────────────────────────────────────────────────────
@@ -308,6 +315,15 @@ def fusion_mode_from_env() -> str:
     if value not in ("rrf", "score_interp"):
         raise ValueError(f"Unknown fusion mode: {value!r}")
     return value
+
+
+# Deterministic preference-intent query sharpening and bounded cue boosting.
+# Fires only when is_preference_query(query) is True; zero overhead otherwise.
+SUPERMEM_PREFERENCE_BOOST: bool = _bool_env("SUPERMEM_PREFERENCE_BOOST", True)
+
+
+def preference_boost_enabled_from_env() -> bool:
+    return _bool_env("SUPERMEM_PREFERENCE_BOOST", True)
 
 
 # ── Logging ───────────────────────────────────────────────────────────────────
