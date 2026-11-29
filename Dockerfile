@@ -40,7 +40,6 @@ ENV PYTHONUNBUFFERED=1
 
 # Default supermem data dirs
 ENV SUPERMEM_DB_PATH=/data/supermem.db
-ENV SUPERMEM_KUZU_PATH=/data/graph
 ENV SUPERMEM_CHROMA_PATH=/data/chroma
 ENV SUPERMEM_VAULT_PATH=/vault
 

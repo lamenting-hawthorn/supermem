@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Write-time temporal grounding (`SUPERMEM_RESOLVE_RELATIVE_DATES`, default true): a deterministic pure-Python resolver annotates relative expressions inline with ISO dates against observation/session time while preserving the original words, remaining idempotent, and deliberately leaving vague terms such as "recently" unresolved.
+- Typed memory graph edges: `entity_edges` now carries `edge_type` (legacy rows migrate as `wikilink`), recursive expansion can filter edge types, and a sibling `obs_edges` table stores observation-ID relationships. `obs_edges` is separate because entity edges are keyed by entity names and cannot faithfully represent memory-to-memory similarity/supersession. Revision writes record typed old-to-new `supersedes` edges.
+- Optional write-time auto-related linking (`SUPERMEM_AUTO_RELATED_EDGES`, default true): the one existing vector conflict scan also links at most the top three active neighbors with cosine distance at most 0.55, without an additional vector search.
+- Exact write deduplication (`SUPERMEM_EXACT_DEDUP`, default true) using an indexed SHA-256 digest of case/whitespace-canonicalized content; only active lifecycle-visible observations of the same type block duplicates, so superseded or expired copies can be rewritten and typed fact rows are not collapsed into their source episodes.
+- Conservative opt-in semantic near-deduplication (`SUPERMEM_SEMANTIC_DEDUP`, default false): active same-type vector matches at cosine similarity 0.85 or higher are revised/superseded instead of duplicated.
+- Provider-injected atomic fact extraction (`SUPERMEM_FACT_EXTRACTION`, default false) in `supermem.capture.fact_extractor`. No built-in LLM client ships; sync or async application providers return `(text, slot_key, observed_at)` facts, episodes write normally, facts use `obs_type="fact"`, provenance points at the episode observation, slot supersession retires stale facts, and provider/write failures only log warnings.
+- Document-grouped contextual embedding seam in the sqlite-vec backend: embedders may expose an optional `embed_documents(docs: list[list[str]])` capability, in which case bulk and single-file ingestion pass chunks grouped by parent document (one inner list per source document, batching never splits a document) so document-aware embedding models can encode each chunk with its document context. Standard embedders without the capability are unaffected — same flattened batches, same call count, no extra embedding passes. No contextual embedder implementation ships yet; this is the plug-in seam only.
+- Advisory retrieval confidence metadata on hybrid search, MCP `supermem_hybrid`, and Worker `/search`: `top_score`, `score_margin`, `lexical_overlap`, and `low_confidence`. The signals are computed once in the hybrid retriever, never filter or re-rank results, and give callers independent evidence for abstention decisions.
+
+### Changed
+- Replaced the archived KuzuDB graph backend with an `entity_edges` adjacency table in the authoritative SQLite database, recursive-CTE traversal, and a narrow backend-neutral `GraphStore` seam. Entity edges remain derived state re-extracted from `[[wikilinks]]` when the vault is reindexed, so no Kuzu data migration is required. The first schema upgrade marks existing entity rows dirty so the next vault walk repopulates edges even when file mtimes are unchanged.
+- `SUPERMEM_VECTOR_MAX_DISTANCE` now defaults to a generous 0.55 recall floor for the default bge-small embedder rather than 0.35. The floor is explicitly model-specific recall control, not an abstention/confidence gate; other embedders still require their own calibration and `off` remains supported.
+- Backup and restore now need only the vault plus the main SQLite database for lifecycle and graph state; there is no separate graph database directory.
+- Vault FTS observations now use the configurable `SUPERMEM_MAX_OBS_CHARS` cap (default 65536) instead of a silent hardcoded 4096-character cutoff. Oversized files log entity name and original length; vector chunking continues to use the full privacy-filtered content.
+- Worker `/index/rebuild` now forces a full vault reindex rather than depending on file-mtime dirty checks.
+
+### Fixed
+- Serialized every logical SQLite write through `DatabaseManager`'s write lock, including multi-statement transactions and initialization-time purge, so concurrent MCP/watchdog writers cannot interleave statements or commit/rollback another writer's transaction on the shared connection.
+- CLI and Worker backups now use SQLite's online backup API instead of copying a live database file, preserving committed WAL-resident pages in a transactionally consistent snapshot; restore removes stale SQLite sidecar files before installing the snapshot.
+- Deleting the derived `vectors.db` cache no longer leaves clean entity metadata preventing vector regeneration. Vault walks detect an empty vector cache and bypass dirty-skipping so vector search is rebuildable; documentation now distinguishes authoritative `supermem.db` state from the rebuildable vector cache.
+
+### Removed
+- Removed the `kuzu` dependency, `SUPERMEM_KUZU_PATH`, and separate graph-path configuration.
+
 ## [0.4.0] - 2026-09-24
 
 ### Added

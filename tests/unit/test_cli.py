@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import tarfile
 from pathlib import Path
 from unittest.mock import patch
@@ -94,6 +95,19 @@ def test_no_subcommand_exits():
 # ── cmd_backup ────────────────────────────────────────────────────────────────
 
 
+def _sqlite_db_with_wal_resident_row(path: Path, token: str) -> sqlite3.Connection:
+    """Create a WAL database whose latest committed row is not checkpointed."""
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE payload(value TEXT NOT NULL)")
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    conn.execute("INSERT INTO payload(value) VALUES (?)", (token,))
+    conn.commit()
+    return conn
+
+
 def test_cmd_backup_creates_archive(tmp_path: Path):
     import argparse
     import supermem.config as cfg
@@ -103,21 +117,39 @@ def test_cmd_backup_creates_archive(tmp_path: Path):
     vault.mkdir()
     (vault / "note.md").write_text("# Test note")
     db_file = tmp_path / "supermem.db"
-    db_file.write_bytes(b"SQLite fake data")
+    token = "wal-only-backup-token"
+    source_conn = _sqlite_db_with_wal_resident_row(db_file, token)
     output = tmp_path / "backup.tar.gz"
 
-    ns = argparse.Namespace(output=str(output))
-    with (
-        patch.object(cfg, "SUPERMEM_VAULT_PATH", vault),
-        patch.object(cfg, "SUPERMEM_DB_PATH", db_file),
-    ):
-        cmd_backup(ns)
+    try:
+        assert (tmp_path / "supermem.db-wal").stat().st_size > 0
+        # The regression setup really is WAL-resident: copying only the base
+        # file, as the old implementation did, cannot see this committed row.
+        assert token.encode() not in db_file.read_bytes()
+
+        ns = argparse.Namespace(output=str(output))
+        with (
+            patch.object(cfg, "SUPERMEM_VAULT_PATH", vault),
+            patch.object(cfg, "SUPERMEM_DB_PATH", db_file),
+        ):
+            cmd_backup(ns)
+    finally:
+        source_conn.close()
 
     assert output.exists()
     with tarfile.open(output, "r:gz") as tar:
         names = tar.getnames()
-    assert "vault/note.md" in names
-    assert "supermem.db" in names
+        assert "vault/note.md" in names
+        assert "supermem.db" in names
+        snapshot = tmp_path / "snapshot.db"
+        extracted = tar.extractfile("supermem.db")
+        assert extracted is not None
+        snapshot.write_bytes(extracted.read())
+    restored = sqlite3.connect(snapshot)
+    try:
+        assert restored.execute("SELECT value FROM payload").fetchall() == [(token,)]
+    finally:
+        restored.close()
 
 
 # ── cmd_restore ───────────────────────────────────────────────────────────────
@@ -149,6 +181,12 @@ def test_cmd_restore_extracts_files(tmp_path: Path):
         db_src.write_bytes(b"fake db")
         tar.add(str(db_src), arcname="supermem.db")
 
+    # A single-file SQLite snapshot must not be paired with stale sidecars
+    # left over from the live database being replaced.
+    db_restore.write_bytes(b"old live db")
+    for suffix in ("-wal", "-shm", "-journal"):
+        Path(f"{db_restore}{suffix}").write_bytes(b"stale")
+
     ns = argparse.Namespace(archive=str(archive))
     with (
         patch("supermem.config.SUPERMEM_VAULT_PATH", vault_restore),
@@ -158,6 +196,8 @@ def test_cmd_restore_extracts_files(tmp_path: Path):
 
     assert (vault_restore / "note.md").exists()
     assert db_restore.exists()
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert not Path(f"{db_restore}{suffix}").exists()
 
 
 # ── _worker_port ──────────────────────────────────────────────────────────────

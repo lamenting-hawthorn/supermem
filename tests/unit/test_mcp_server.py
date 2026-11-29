@@ -203,9 +203,18 @@ class TestSupermemHybridTool:
 
     @pytest.mark.asyncio
     async def test_successful_search(self, monkeypatch):
+        confidence = {
+            "top_score": 0.62,
+            "score_margin": 0.18,
+            "lexical_overlap": 0.75,
+            "low_confidence": False,
+        }
         mock_ret = AsyncMock()
         mock_ret.search.return_value = RetrievalResult(
-            obs_ids=[1, 2], source_tier=1, latency_ms=0.5
+            obs_ids=[1, 2],
+            source_tier=1,
+            latency_ms=0.5,
+            metadata={"confidence": confidence},
         )
         mock_ret.get_observations.return_value = [
             {"id": 1, "content": "Alice works at Acme"},
@@ -216,6 +225,7 @@ class TestSupermemHybridTool:
         assert data["source_tier"] == 1
         assert data["obs_ids"] == [1, 2]
         assert len(data["observations"]) == 2
+        assert data["confidence"] == confidence
 
     @pytest.mark.asyncio
     async def test_search_exception_returns_error(self, monkeypatch):

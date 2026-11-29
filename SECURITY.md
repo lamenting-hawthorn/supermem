@@ -8,7 +8,7 @@ unless additional production controls are added.
 ## Current safeguards
 
 - **Local-first storage:** memory is stored in a local Markdown vault and SQLite
-  database; optional Kuzu/Chroma indexes can be rebuilt.
+  database; the entity graph and optional vector indexes can be rebuilt.
 - **Private block stripping:** content wrapped in `<private>...</private>` is
   stripped before indexing or persistence.
 - **Observation lifecycle:** memories carry provenance, confidence, sensitivity,

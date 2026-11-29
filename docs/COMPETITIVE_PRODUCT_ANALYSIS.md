@@ -55,8 +55,8 @@ Key divergences worth noting:
 
 Takeaway for supermem: **extraction + entity boosting + lifecycle-aware
 reads are table stakes. Heavy graph machinery is optional and unproven on
-the hardest question types.** Our Kuzu graph should carry topology and
-provenance; facts belong in SQLite where FTS5 + sqlite-vec + temporal WHERE
+the hardest question types.** Our SQLite entity-edge graph should carry topology
+and provenance; facts belong in SQLite where FTS5 + sqlite-vec + temporal WHERE
 clauses are free.
 
 ---
@@ -83,7 +83,7 @@ Legend: ✅ have · ⚠️ partial · ❌ missing
 | Memory middleware (retrieve→inject→write-back) | supermemory `withSupermemory`, mem0 proxy | ⚠️ Claude Code hooks only |
 | Per-user/container isolation | supermemory containerTags, cognee per-dataset engines | ❌ single-tenant vault |
 | Scoped/expiring API keys | supermemory, mem0 | ❌ single static Bearer |
-| Backup covers all stores | — | ⚠️ vault+supermem.db only; vectors.db & Kuzu excluded |
+| Backup covers all stores | — | ⚠️ vault+supermem.db only; vectors.db excluded |
 | MCP output schemas + annotations | supermemory (zod in+out, readOnly/destructive hints) | ❌ |
 | Retrieval `explain`/score breakdown | mem0 `explain=true`, supermemory `similarity` labels | ⚠️ `source_tier` only |
 
@@ -133,7 +133,7 @@ generalize 'Gamecube' to 'gaming console'").
 
 ### P1 — Fact store: versioned, bi-temporal, provenance-stamped
 
-New SQLite table (facts live in SQLite, topology stays in Kuzu):
+New SQLite table (facts live in SQLite, topology stays in the entity-edge graph):
 
 ```sql
 facts(id, text, text_hash, embedding_id→vec, 
@@ -163,8 +163,8 @@ Do mem0's version first, not graphiti's: `entities(name, embedding)` +
 entities (heuristic/spaCy-style, not LLM — mem0 converged on this),
 entity-search at similarity ≥0.5, boost linked facts by
 `sim * 0.5 * (1/(1 + 0.001*(n_linked-1)²))`. No Cypher needed — two SQLite
-tables. Kuzu stays for `[[wikilink]]` topology and provenance; later, if
-typed relations prove out, add the `RelatesToNode_` fact-node pattern
+tables. The entity-edge graph stays for `[[wikilink]]` topology and provenance;
+later, if typed relations prove out, add the `RelatesToNode_` fact-node pattern
 (graphiti's Kuzu workaround) with fact UUIDs as join keys into SQLite.
 
 ### P3 — Lifecycle API polish
@@ -240,7 +240,7 @@ same invariant.
 
 ### P8 — Ops completeness
 
-- Backup must include `vectors.db` + Kuzu graph (today: vault+main DB only).
+- Backup must include `vectors.db` (the entity graph already lives in the main DB).
 - Request-log table powering `/stats` (method/path/status/latency per call);
   opt-in telemetry only — local-first shouldn't phone home.
 - `explain=true` score breakdowns for relevance debugging.
@@ -276,7 +276,7 @@ From the two eval-harness repos:
 ## 4. What NOT to build
 
 - 25 vector-store backends (mem0) or 19 search types (cognee) — ship
-  SQLite+vec+Kuzu done well.
+  SQLite+vec+entity-graph done well.
 - LLM triplet graph extraction as the primary path (mem0 abandoned it;
   cognee's graph didn't fix multi-hop anyway).
 - mem0's notices/upsell machinery, PostHog defaults-on telemetry.

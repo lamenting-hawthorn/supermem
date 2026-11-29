@@ -69,9 +69,6 @@ SUPERMEM_VAULT_PATH: Path = Path(
     os.getenv("SUPERMEM_VAULT_PATH", str(_read_vault_path()))
 )
 
-_default_kuzu = Path.home() / ".supermem" / "graph"
-SUPERMEM_KUZU_PATH: Path = Path(os.getenv("SUPERMEM_KUZU_PATH", str(_default_kuzu)))
-
 _default_chroma = Path.home() / ".supermem" / "chroma"
 SUPERMEM_CHROMA_PATH: Path = Path(
     os.getenv("SUPERMEM_CHROMA_PATH", str(_default_chroma))
@@ -172,21 +169,24 @@ def vector_backend_from_env() -> str:
 SUPERMEM_VECTOR_BACKEND: str = vector_backend_from_env()
 
 
-# ── Vector relevance floor ──────────────────────────────────────────────────
-# SUPERMEM_VECTOR_MAX_DISTANCE: cosine-distance cutoff for the sqlite-vec
-# tier. KNN otherwise always returns top-k nearest rows — including
+# ── Vector recall floor ─────────────────────────────────────────────────────
+# SUPERMEM_VECTOR_MAX_DISTANCE: generous cosine-distance recall floor for the
+# sqlite-vec tier. KNN otherwise always returns top-k nearest rows — including
 # irrelevant hits for out-of-scope queries — so hits worse than this are
-# dropped. Calibrated on the frozen bench corpus for the default embedder
-# (BAAI/bge-small-en-v1.5): true hits ≲0.31, noise ≳0.36. Retune per
-# embedding model/corpus; "off"/"none" disables the floor.
+# dropped before fusion. This is NOT an abstention/confidence gate: real
+# bge-small-en-v1.5 hits on conversational memory reach distances near 0.48,
+# while unanswerable queries overlap the same range. The 0.55 default is
+# calibrated only for the default embedder (BAAI/bge-small-en-v1.5); other
+# embedders use different similarity scales and need their own calibration.
+# "off"/"none" disables the floor.
 def _parse_vector_max_distance(raw: str | None) -> float | None:
     val = (raw or "").strip().lower()
     if val in {"off", "none", "disabled", "false"}:
         return None
     try:
-        return float(val) if val else 0.35
+        return float(val) if val else 0.55
     except ValueError:
-        return 0.35
+        return 0.55
 
 
 def vector_max_distance_from_env() -> float | None:
@@ -195,15 +195,62 @@ def vector_max_distance_from_env() -> float | None:
 
 SUPERMEM_VECTOR_MAX_DISTANCE: float | None = vector_max_distance_from_env()
 
-# Path of the sqlite-vec store (default: vectors.db beside the main DB so a
-# single backup of ~/.supermem covers everything).
+# Path of the sqlite-vec store (default: vectors.db beside the main DB). This
+# derived cache is rebuildable and is not required in authoritative backups.
 SUPERMEM_VECTORS_PATH: Path = Path(
     os.getenv("SUPERMEM_VECTORS_PATH", str(SUPERMEM_DB_PATH.parent / "vectors.db"))
 )
 
 # ── Feature flags ─────────────────────────────────────────────────────────────
 
+
+def _bool_env(name: str, default: bool) -> bool:
+    """Parse a boolean environment flag with explicit true/false spellings."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
 SUPERMEM_VECTOR: bool = os.getenv("SUPERMEM_VECTOR", "false").lower() == "true"
+
+# Write-time memory transformations. Deterministic features default ON; the
+# provider-dependent fact-extraction seam defaults OFF. Runtime code uses the
+# live helpers below so tests and embedding applications can change the
+# environment after module import.
+SUPERMEM_RESOLVE_RELATIVE_DATES: bool = _bool_env(
+    "SUPERMEM_RESOLVE_RELATIVE_DATES", True
+)
+SUPERMEM_AUTO_RELATED_EDGES: bool = _bool_env("SUPERMEM_AUTO_RELATED_EDGES", True)
+SUPERMEM_EXACT_DEDUP: bool = _bool_env("SUPERMEM_EXACT_DEDUP", True)
+SUPERMEM_SEMANTIC_DEDUP: bool = _bool_env("SUPERMEM_SEMANTIC_DEDUP", False)
+SUPERMEM_FACT_EXTRACTION: bool = _bool_env("SUPERMEM_FACT_EXTRACTION", False)
+
+
+def resolve_relative_dates_enabled_from_env() -> bool:
+    return _bool_env("SUPERMEM_RESOLVE_RELATIVE_DATES", True)
+
+
+def auto_related_edges_enabled_from_env() -> bool:
+    return _bool_env("SUPERMEM_AUTO_RELATED_EDGES", True)
+
+
+def exact_dedup_enabled_from_env() -> bool:
+    return _bool_env("SUPERMEM_EXACT_DEDUP", True)
+
+
+def semantic_dedup_enabled_from_env() -> bool:
+    return _bool_env("SUPERMEM_SEMANTIC_DEDUP", False)
+
+
+def fact_extraction_enabled_from_env() -> bool:
+    return _bool_env("SUPERMEM_FACT_EXTRACTION", False)
+
 
 # ── Agent / sandbox ───────────────────────────────────────────────────────────
 
@@ -215,6 +262,12 @@ SUPERMEM_SANDBOX_TIMEOUT: int = int(os.getenv("SUPERMEM_SANDBOX_TIMEOUT", "20"))
 SUPERMEM_FILE_SIZE_LIMIT: int = 1 * 1024 * 1024
 SUPERMEM_DIR_SIZE_LIMIT: int = 10 * 1024 * 1024
 SUPERMEM_MEMORY_SIZE_LIMIT: int = 100 * 1024 * 1024
+# Maximum vault-file body characters persisted as one entity_content
+# observation. Vector chunking still uses the full privacy-filtered source text;
+# this cap only bounds the FTS/observation representation.
+SUPERMEM_MAX_OBS_CHARS: int = max(
+    1024, int(os.getenv("SUPERMEM_MAX_OBS_CHARS", "65536"))
+)
 
 # ── Capture / compression ─────────────────────────────────────────────────────
 

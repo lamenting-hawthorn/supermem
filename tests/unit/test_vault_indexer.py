@@ -9,9 +9,10 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 
+import supermem.indexer.vault as vault_module
 from supermem.indexer.vault import VaultIndexer
 from supermem.storage.database import DatabaseManager
-from supermem.storage.graph import KuzuGraphManager
+from supermem.storage.graph import SqliteGraphStore
 
 
 @pytest_asyncio.fixture
@@ -22,11 +23,11 @@ async def db(tmp_path: Path) -> DatabaseManager:
     await d.close()
 
 
-@pytest.fixture
-def graph(tmp_path: Path) -> KuzuGraphManager:
-    g = KuzuGraphManager(tmp_path / "graph")
-    g.init()
-    return g
+@pytest_asyncio.fixture
+async def graph(db: DatabaseManager) -> SqliteGraphStore:
+    store = SqliteGraphStore(db)
+    store.init()
+    return store
 
 
 @pytest.fixture
@@ -38,7 +39,7 @@ def vault(tmp_path: Path) -> Path:
 
 @pytest_asyncio.fixture
 async def indexer(
-    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+    db: DatabaseManager, graph: SqliteGraphStore, vault: Path
 ) -> VaultIndexer:
     return VaultIndexer(db=db, graph=graph, vault_path=vault)
 
@@ -163,6 +164,72 @@ async def test_reindex_supersedes_old_entity_content(
 
 
 @pytest.mark.asyncio
+async def test_failed_edge_write_does_not_mark_file_clean(
+    indexer: VaultIndexer,
+    db: DatabaseManager,
+    graph: SqliteGraphStore,
+    vault: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    note = vault / "Retry.md"
+    note.write_text("# Retry v1 links [[Bob]]")
+    await indexer.index_file(note)
+    last_indexed = await db.get_entity_last_indexed("Retry")
+    assert last_indexed is not None
+
+    note.write_text("# Retry v2 links [[Carol]]")
+    new_mtime = time.time() + 1
+    os.utime(note, (new_mtime, new_mtime))
+
+    original_incremental_update = graph.incremental_update
+
+    async def fail_incremental_update(entity_name: str, new_targets: list[str]) -> None:
+        raise RuntimeError("simulated edge-write failure")
+
+    monkeypatch.setattr(graph, "incremental_update", fail_incremental_update)
+    count = await indexer.walk()
+
+    assert count == 0
+    assert await db.get_entity_last_indexed("Retry") == last_indexed
+
+    monkeypatch.setattr(graph, "incremental_update", original_incremental_update)
+    count = await indexer.walk()
+
+    assert count == 1
+    assert await graph.get_neighbors("Retry") == ["Carol"]
+    assert await db.get_entity_last_indexed("Retry") != last_indexed
+
+
+@pytest.mark.asyncio
+async def test_walk_force_bypasses_mtime_dirty_skip(
+    indexer: VaultIndexer,
+    db: DatabaseManager,
+    vault: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    note = vault / "Forced.md"
+    note.write_text("# Forced rebuild")
+    old_mtime = time.time() - 10
+    os.utime(note, (old_mtime, old_mtime))
+    await indexer.index_file(note)
+
+    write_calls = 0
+    original_write = db.write_observation
+
+    async def counting_write(*args, **kwargs):
+        nonlocal write_calls
+        write_calls += 1
+        return await original_write(*args, **kwargs)
+
+    monkeypatch.setattr(db, "write_observation", counting_write)
+    assert await indexer.walk() == 1
+    assert write_calls == 0
+
+    assert await indexer.walk(force=True) == 1
+    assert write_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_walk_reconciles_deleted_file(
     indexer: VaultIndexer, db: DatabaseManager, vault: Path
 ) -> None:
@@ -190,6 +257,93 @@ async def test_on_deleted_supersedes_and_removes_metadata(
 
     assert await db.get_entity_last_indexed("Mallory") is None
     assert await db.fts_search("secret") == []
+
+
+@pytest.mark.asyncio
+async def test_on_deleted_cascades_incoming_and_outgoing_edges(
+    indexer: VaultIndexer,
+    db: DatabaseManager,
+    graph: SqliteGraphStore,
+    vault: Path,
+) -> None:
+    target = vault / "Target.md"
+    target.write_text("# Target links [[Outbound]]")
+    source = vault / "Source.md"
+    source.write_text("# Source links [[Target]]")
+    outbound = vault / "Outbound.md"
+    outbound.write_text("# Outbound")
+    await indexer.walk()
+    assert await graph.get_neighbors("Source") == ["Target"]
+    assert await graph.get_neighbors("Target") == ["Outbound"]
+
+    await indexer.on_deleted(target)
+
+    assert await db.get_entity_last_indexed("Target") is None
+    assert await graph.get_neighbors("Source") == []
+    assert await graph.get_neighbors("Target") == []
+    assert await graph.get_neighbors("Outbound") == []
+
+
+# ── Long-content observation indexing ────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_long_vault_content_beyond_old_cap_is_searchable_and_complete(
+    indexer: VaultIndexer, db: DatabaseManager, vault: Path
+) -> None:
+    token = "zzqeightkilotoken"
+    body = ("a" * 8000) + f" {token} " + ("b" * 1000)
+    note = vault / "Long.md"
+    note.write_text(body)
+
+    await indexer.index_file(note)
+
+    ids = await db.fts_search(token)
+    assert len(ids) == 1
+    rows = await db.get_observations(ids)
+    assert token in rows[0]["content"]
+    assert body in rows[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_vault_observation_over_cap_warns_and_truncates_exactly(
+    indexer: VaultIndexer,
+    db: DatabaseManager,
+    vault: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cap = 128
+    monkeypatch.setattr(vault_module, "SUPERMEM_MAX_OBS_CHARS", cap)
+    warnings: list[tuple[str, dict]] = []
+
+    class CaptureLog:
+        def warning(self, event: str, **fields) -> None:
+            warnings.append((event, fields))
+
+        def info(self, *_args, **_fields) -> None:
+            pass
+
+        def debug(self, *_args, **_fields) -> None:
+            pass
+
+    monkeypatch.setattr(vault_module, "log", CaptureLog())
+    body = "zzqinsidecap " + ("x" * 220) + " zzqoutsidecap"
+    note = vault / "Capped.md"
+    note.write_text(body)
+
+    await indexer.index_file(note)
+
+    assert (
+        "vault_observation_truncated",
+        {"entity": "Capped", "original_chars": len(body), "max_obs_chars": cap},
+    ) in warnings
+    ids = await db.fts_search("zzqinsidecap")
+    assert len(ids) == 1
+    row = (await db.get_observations(ids))[0]
+    indexed_body = row["content"].removeprefix("[entity:Capped]\n")
+    assert len(indexed_body) == cap
+    assert indexed_body == body[:cap]
+    assert await db.fts_search("zzqoutsidecap") == []
 
 
 # ── Vector ingestion ─────────────────────────────────────────────────────────
@@ -220,7 +374,7 @@ class _FakeVector:
 
 @pytest.mark.asyncio
 async def test_index_file_ingests_vectors_when_available(
-    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+    db: DatabaseManager, graph: SqliteGraphStore, vault: Path
 ) -> None:
     fake = _FakeVector()
     indexer = VaultIndexer(db=db, graph=graph, vector=fake, vault_path=vault)
@@ -238,7 +392,7 @@ async def test_index_file_ingests_vectors_when_available(
 
 @pytest.mark.asyncio
 async def test_index_file_no_vector_does_not_raise(
-    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+    db: DatabaseManager, graph: SqliteGraphStore, vault: Path
 ) -> None:
     indexer = VaultIndexer(db=db, graph=graph, vector=None, vault_path=vault)
     note = vault / "Grace.md"
@@ -248,7 +402,7 @@ async def test_index_file_no_vector_does_not_raise(
 
 @pytest.mark.asyncio
 async def test_on_deleted_cleans_vectors(
-    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+    db: DatabaseManager, graph: SqliteGraphStore, vault: Path
 ) -> None:
     fake = _FakeVector()
     indexer = VaultIndexer(db=db, graph=graph, vector=fake, vault_path=vault)
@@ -389,6 +543,9 @@ class _RecordingVectorStore:
     async def search(self, query: str, limit: int = 10) -> list[tuple[int, float]]:
         return []
 
+    async def has_any_vectors(self) -> bool:
+        return bool(self.batch_calls or self.single_calls)
+
     async def delete_by_source(self, source_uri: str) -> None:
         pass
 
@@ -398,7 +555,7 @@ class _RecordingVectorStore:
 
 @pytest.mark.asyncio
 async def test_walk_routes_vector_ingestion_through_upsert_many(
-    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+    db: DatabaseManager, graph: SqliteGraphStore, vault: Path
 ) -> None:
     vector = _RecordingVectorStore()
     indexer = VaultIndexer(db=db, graph=graph, vector=vector, vault_path=vault)
@@ -420,7 +577,7 @@ async def test_walk_routes_vector_ingestion_through_upsert_many(
 
 @pytest.mark.asyncio
 async def test_index_file_uses_per_file_upsert_not_batch(
-    db: DatabaseManager, graph: KuzuGraphManager, vault: Path
+    db: DatabaseManager, graph: SqliteGraphStore, vault: Path
 ) -> None:
     vector = _RecordingVectorStore()
     indexer = VaultIndexer(db=db, graph=graph, vector=vector, vault_path=vault)
@@ -433,3 +590,145 @@ async def test_index_file_uses_per_file_upsert_not_batch(
     assert len(vector.single_calls) == 1
     _chunks, _obs, source = vector.single_calls[0]
     assert source == "Gamma"
+
+
+# ── Document-grouped contextual embedding through a real vector backend ──────
+
+
+def _multi_sentence(text: str, sentences: int) -> str:
+    return "\n\n".join(f"{text} sentence number {i}." for i in range(sentences))
+
+
+@pytest.fixture
+def sqlite_vec_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("sqlite_vec", reason="sqlite-vec not installed")
+    import supermem.storage.vector_sqlite as vector_sqlite_mod
+
+    monkeypatch.setattr(vector_sqlite_mod, "SUPERMEM_VECTOR", True)
+
+
+class _VaultRecordingContextualEmbedder:
+    """Contextual embedder recording grouped inputs; constant unit vectors."""
+
+    def __init__(self) -> None:
+        self.flat_calls: list[list[str]] = []
+        self.doc_calls: list[list[list[str]]] = []
+
+    def __call__(self, input):  # noqa: A002
+        self.flat_calls.append(list(input))
+        return [[1.0, 0.0, 0.0, 0.0] for _ in input]
+
+    def embed_documents(self, docs):
+        self.doc_calls.append([list(doc) for doc in docs])
+        return [[[1.0, 0.0, 0.0, 0.0] for _ in doc] for doc in docs]
+
+
+class _VaultRecordingFlatEmbedder:
+    """Standard embedder recording exact flat call inputs."""
+
+    def __init__(self) -> None:
+        self.flat_calls: list[list[str]] = []
+
+    def __call__(self, input):  # noqa: A002
+        self.flat_calls.append(list(input))
+        return [[1.0, 0.0, 0.0, 0.0] for _ in input]
+
+
+def _make_sqlite_vector(tmp_path: Path, embedder) -> object:
+    from supermem.storage.vector_sqlite import SqliteVecManager
+
+    mgr = SqliteVecManager(
+        db_path=tmp_path / "vectors.db",
+        embedder=({"provider": "fake", "model": "fake"}, embedder),
+    )
+    mgr.init()
+    return mgr
+
+
+@pytest.mark.asyncio
+async def test_walk_groups_chunks_per_document_for_contextual_embedder(
+    db: DatabaseManager,
+    graph: SqliteGraphStore,
+    vault: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_vec_enabled: None,
+) -> None:
+    """Mixed batch across 2+ vault files: a contextual embedder receives
+    chunks grouped by parent document (one inner list per file), with chunk
+    ordering inside each document preserved."""
+    monkeypatch.setattr(VaultIndexer, "CHUNK_TARGET_CHARS", 60)
+    alpha_text = _multi_sentence("Alpha", 12)
+    beta_text = _multi_sentence("Beta", 12)
+    (vault / "Alpha.md").write_text(f"# Alpha\n\n{alpha_text}")
+    (vault / "Beta.md").write_text(f"# Beta\n\n{beta_text}")
+    emb = _VaultRecordingContextualEmbedder()
+    vector = _make_sqlite_vector(tmp_path, emb)
+    indexer = VaultIndexer(db=db, graph=graph, vector=vector, vault_path=vault)
+
+    count = await indexer.walk()
+
+    assert count == 2
+    # Both files embed in one contextual pass; the flat path is never used.
+    assert emb.flat_calls == []
+    assert len(emb.doc_calls) == 1
+    grouped = emb.doc_calls[0]
+    assert len(grouped) == 2  # one inner chunk list per vault file
+
+    expected_alpha = [
+        c["text"] for c in VaultIndexer._chunk_text(f"# Alpha\n\n{alpha_text}".strip())
+    ]
+    expected_beta = [
+        c["text"] for c in VaultIndexer._chunk_text(f"# Beta\n\n{beta_text}".strip())
+    ]
+    assert len(expected_alpha) > 1 and len(expected_beta) > 1  # multi-chunk files
+    # rglob ordering is unspecified: match documents to files by content.
+    by_first_chunk = {doc[0]: doc for doc in grouped}
+    assert expected_alpha[0] in by_first_chunk
+    assert expected_beta[0] in by_first_chunk
+    assert by_first_chunk[expected_alpha[0]] == expected_alpha
+    assert by_first_chunk[expected_beta[0]] == expected_beta
+    # Every chunk vector actually landed in the store.
+    assert await vector.has_any_vectors()
+
+
+@pytest.mark.asyncio
+async def test_walk_standard_embedder_still_flattens_across_files(
+    db: DatabaseManager,
+    graph: SqliteGraphStore,
+    vault: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_vec_enabled: None,
+) -> None:
+    """Standard embedders see zero behavioral change end-to-end: one flattened
+    embed pass over all vault files' chunks concatenated in item order."""
+    monkeypatch.setattr(VaultIndexer, "CHUNK_TARGET_CHARS", 60)
+    (vault / "Alpha.md").write_text(f"# Alpha\n\n{_multi_sentence('Alpha', 8)}")
+    (vault / "Beta.md").write_text(f"# Beta\n\n{_multi_sentence('Beta', 8)}")
+    emb = _VaultRecordingFlatEmbedder()
+    vector = _make_sqlite_vector(tmp_path, emb)
+    indexer = VaultIndexer(db=db, graph=graph, vector=vector, vault_path=vault)
+
+    count = await indexer.walk()
+
+    assert count == 2
+    # Exactly one embed call for the whole walk (total chunks ≪ 64), input is
+    # the flat per-file concatenation — byte-identical to pre-seam behavior.
+    assert len(emb.flat_calls) == 1
+    flat = emb.flat_calls[0]
+    expected_alpha = [
+        c["text"]
+        for c in VaultIndexer._chunk_text(
+            f"# Alpha\n\n{_multi_sentence('Alpha', 8)}".strip()
+        )
+    ]
+    expected_beta = [
+        c["text"]
+        for c in VaultIndexer._chunk_text(
+            f"# Beta\n\n{_multi_sentence('Beta', 8)}".strip()
+        )
+    ]
+    assert (
+        flat == expected_alpha + expected_beta or flat == expected_beta + expected_alpha
+    )

@@ -51,12 +51,14 @@ Fixed: legs fetch `max(3*limit, 30)`.
 ### 6. Distance floor cannot carry abstention on this domain
 
 Measured: real evidence at 0.15–0.43; out-of-scope noise at 0.24–0.44 —
-**completely overlapping**. No absolute threshold separates them. The 0.35
-default remains correct for clean corpora; on conversational data it both
-drops real hits and still leaks noise on `_abs` queries. Neither ms-marco
+**completely overlapping**. No absolute threshold separates them. The old 0.35
+default was a clean-corpus calibration; the current 0.55 default is a generous
+recall floor for the default embedder, not an abstention gate. Abstention
+evidence is carried separately in advisory confidence metadata. Neither ms-marco
 nor bge-reranker-base separate cleanly either (hits scored −10, noise +2).
 **Abstention on conversational corpora is a known-hard open item** —
-options: reranker-score gating (imperfect here), or LLM-judged relevance.
+confidence metadata informs the decision, but downstream enforcement remains
+callers' responsibility.
 
 ### 7. Bulk indexing throughput
 
@@ -90,7 +92,7 @@ min) — the residual lever is chunk-count reduction or a stronger runtime.
 | I4 | BGE query prefix | **fixed** | `query_embed` path |
 | I5 | Per-leg k starves fusion | **fixed** | 3× over-fetch |
 | I6 | Slow bulk embed | **fixed (partial)** | batched; CPU-bound remains |
-| I7 | Distance floor ↔ abstention | **open** | needs reranker-score gate or per-domain floor |
+| I7 | Distance floor ↔ abstention | **architecture separated; enforcement open** | carry confidence metadata; callers/evaluators decide how to act |
 | I8 | Reranker off by default in bench | **fixed** | adapter enables it |
 | I9 | **No extraction layer** (raw transcript indexed; every winner extracts facts) | **open — biggest architectural gap** | ingest-time LLM fact extraction (optional, off by default) |
 | I10 | No temporal query handling (`question_date` ↔ `haystack_dates`; +7–11% on 133 temporal cases) | **open** | resolve relative-time phrases / date-filter boost |
@@ -104,3 +106,63 @@ recall@10 unfiltered on a 15-record slice (67%); hybrid (FTS fix + over-fetch
 + reranker) should land well above zero — the community range for this
 protocol is ~70–97% R@5 on comparable stacks. `_abs` abstention cases will
 partially fail (I7/I12) — that is the honest residual, not a bug to hide.
+
+---
+
+## Official 500-Case LongMemEval-S Results (Batches 1–5, commit `c5c5164`)
+
+Evaluated on the full official `xiaowu0162/longmemeval-cleaned` (`longmemeval_s_cleaned.json`)
+dataset — **500 questions** (470 answerable + 30 `_abs` abstention) — running the
+upgraded single-SQLite Supermem stack (`DatabaseManager` + `SqliteGraphStore` +
+`SqliteVecManager` + `HybridRetriever`, `SUPERMEM_VECTOR_MAX_DISTANCE=0.55`,
+`SUPERMEM_RESOLVE_RELATIVE_DATES=true`, `SUPERMEM_MAX_OBS_CHARS=65536`) with
+`BAAI/bge-small-en-v1.5` (33M, 384d, asymmetric BGE query prefix, no LLM in the loop).
+
+### Overall Retrieval Metrics (470 Answerable Questions)
+
+| Mode | R@1 | R@3 | R@5 | R@10 | All@5 | All@10 | NDCG@10 | MRR |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`score_interp` (default)** | 0.872 | 0.957 | **0.983** | **0.994** | **0.891** | **0.970** | **0.924** | **0.919** |
+| `rrf` | 0.864 | 0.947 | 0.977 | 0.989 | 0.872 | 0.943 | 0.910 | 0.911 |
+| `vector_only` | 0.879 | 0.960 | 0.970 | 0.989 | 0.872 | 0.951 | 0.916 | 0.919 |
+| `fts_only` | 0.838 | 0.898 | 0.904 | 0.909 | 0.726 | 0.747 | 0.822 | 0.868 |
+
+### Breakdown by Question Type (`score_interp`)
+
+| Question Type | N | R@1 | R@3 | R@5 | R@10 | NDCG@10 | MRR |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `knowledge-update` | 72 | 0.972 | **1.000** | **1.000** | **1.000** | 0.984 | 0.986 |
+| `single-session-assistant` | 56 | 0.946 | **1.000** | **1.000** | **1.000** | 0.978 | 0.970 |
+| `single-session-user` | 64 | 0.922 | 0.969 | **1.000** | **1.000** | 0.962 | 0.950 |
+| `multi-session` | 121 | 0.901 | 0.975 | **1.000** | **1.000** | 0.931 | 0.941 |
+| `temporal-reasoning` | 127 | 0.803 | 0.921 | 0.961 | 0.992 | 0.877 | 0.872 |
+| `single-session-preference` | 30 | 0.567 | 0.833 | 0.900 | 0.933 | 0.766 | 0.710 |
+
+### Abstention / Confidence Gate Audit (`score_interp`)
+
+- **Answerable (470)**: `low_confidence=2 (0.4%)` | median `top_score=0.737` | median `lexical_overlap=0.667`
+- **Abstention `_abs` (30)**: `low_confidence=0 (0.0%)` | median `top_score=0.682` | median `lexical_overlap=0.586`
+
+**Interpretation**: Retrieval-side confidence gating cleanly flags *out-of-domain*
+unanswerable queries (e.g. `paraphrase-local` 2/2 caught with 0% false positives),
+but LongMemEval's `_abs` questions are specifically *in-domain adversarial near-misses*
+that reuse the same entities and vocabulary as real user sessions (median overlap
+`0.586`). Distinguishing "same topic, missing detail" requires the reader LLM
+evaluating the retrieved passages — confirming why end-to-end systems rely on
+the reader model for in-domain abstention.
+
+### Apples-to-Apples Comparison Notes
+
+Pure retrieval recall (`R@K`) and end-to-end LLM QA accuracy measure different
+stages of the pipeline and must not be conflated:
+
+- **Pure Retrieval (LongMemEval-S, no LLM)**:
+  - **Supermem (`score_interp`, BGE-small 33M, SQLite)**: **95.7% R@3 / 98.3% R@5 / 99.4% R@10** (97.0% All-Gold@10, 0.924 NDCG@10)
+  - **MemPalace (ChromaDB + MiniLM, no LLM)**: 96.6% R@5 / 98.2% R@10
+  - **SelRoute (SQLite FTS5 + BGE-small / BGE-base)**: 91.4% / 92.0% R@5
+  - **qenlo-memory (SQLite + 22M–33M embedder)**: 82.8% R@3 (published LongMemEval-S retrieval)
+  - **Supermemory**: ~95% R@15 claimed (with LLM extraction + query rewriting + rerank)
+- **End-to-End QA (Retrieval + Reader LLM + LLM Judge — NOT directly comparable to R@K)**:
+  - **OMEGA (SQLite + FTS5 + sqlite-vec + BGE-small + GPT-4.1 reader)**: 95.4% (466/500)
+  - **Mem0 (LLM fact extraction + GPT-4o reader, top-200)**: 94.4–94.8% (note: Mem0's own benchmark reports 88.0% multi-session, 93.6% knowledge-update at top-200)
+  - Next validation milestone: pair Supermem's 98.3% R@5 / 99.4% R@10 retriever with a reader + blinded judge (e.g. via `mem0ai/memory-benchmarks` adapter) to measure end-to-end QA accuracy directly against OMEGA and Mem0.

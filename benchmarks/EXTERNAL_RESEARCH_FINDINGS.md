@@ -147,8 +147,8 @@ an engineering one.
 ### P2.1 Entity linking as a third retrieval leg
 
 Mem0's April-2026 pipeline: semantic similarity + BM25 + entity matching
-scored in parallel and fused. We have FTS5 + sqlite-vec + Kuzu already — an
-entity-extraction pass at ingest with entity-match boost in RRF is the
+scored in parallel and fused. We have FTS5 + sqlite-vec + SQLite entity edges
+already — an entity-extraction pass at ingest with entity-match boost in RRF is the
 natural third leg. This is what multi-hop and cross-session questions reward.
 
 ### P2.2 Knowledge-update is our architectural differentiator — test it harder

@@ -12,16 +12,19 @@ import pytest_asyncio
 from supermem.core.retriever import RetrievalResult
 from supermem.retrieval.hybrid import HybridRetriever
 from supermem.storage.database import DatabaseManager
-from supermem.storage.graph import KuzuGraphManager
+from supermem.storage.graph import SqliteGraphStore
 from supermem.storage.vector import ChromaManager
 
 
 class _FakeRanked:
     """Stand-in for a content-tier retriever returning a fixed ranking."""
 
-    def __init__(self, tier: int, ranked: list[int]):
+    def __init__(
+        self, tier: int, ranked: list[int], scores: dict[int, float] | None = None
+    ):
         self._tier = tier
         self._ranked = ranked
+        self._scores = scores
 
     @property
     def tier(self) -> int:
@@ -33,7 +36,10 @@ class _FakeRanked:
 
     async def search(self, query: str, limit: int = 10) -> RetrievalResult:
         await asyncio.sleep(0)  # yield so concurrent gather actually interleaves
-        return RetrievalResult(obs_ids=self._ranked[:limit], source_tier=self._tier)
+        metadata = {"scores": self._scores} if self._scores is not None else {}
+        return RetrievalResult(
+            obs_ids=self._ranked[:limit], source_tier=self._tier, metadata=metadata
+        )
 
 
 class _FakeGraph(_FakeRanked):
@@ -87,11 +93,11 @@ async def db(tmp_path: Path) -> DatabaseManager:
     await d.close()
 
 
-@pytest.fixture
-def graph(tmp_path: Path) -> KuzuGraphManager:
-    g = KuzuGraphManager(tmp_path / "graph")
-    g.init()
-    return g
+@pytest_asyncio.fixture
+async def graph(db: DatabaseManager) -> SqliteGraphStore:
+    store = SqliteGraphStore(db)
+    store.init()
+    return store
 
 
 @pytest.fixture
@@ -102,7 +108,7 @@ def chroma() -> ChromaManager:
 
 @pytest_asyncio.fixture
 async def retriever(
-    db: DatabaseManager, graph: KuzuGraphManager, chroma: ChromaManager
+    db: DatabaseManager, graph: SqliteGraphStore, chroma: ChromaManager
 ) -> HybridRetriever:
     return HybridRetriever(db=db, graph=graph, vector=chroma)
 
@@ -447,3 +453,133 @@ async def test_confidence_and_sensitivity_filtering(
 
     with pytest.raises(ValueError, match="Unknown sensitivity level"):
         await retriever.search("lifecycle gamma", max_sensitivity="top-secret")
+
+
+# ── Advisory confidence metadata ─────────────────────────────────────────────
+
+
+def test_confidence_tokenization_uses_deduped_alpha_content_terms() -> None:
+    from supermem.retrieval.confidence import content_tokens, lexical_overlap
+
+    assert content_tokens("The the Camera camera x yz 123 camera!") == {"camera"}
+    assert content_tokens("What did the user do?") == {"user"}
+    assert lexical_overlap("camera camera sony", "A Sony camera note") == 1.0
+    assert lexical_overlap("the what did", "the what did") == 0.0
+
+
+@pytest.mark.asyncio
+async def test_confidence_metadata_high_overlap_is_not_low_confidence(
+    db: DatabaseManager, retriever: HybridRetriever
+) -> None:
+    await db.write_observation("Alice uses a Sony camera for video")
+    result = await retriever.search("Sony camera", tier_limit=1)
+
+    confidence = result.metadata["confidence"]
+    assert result.obs_ids
+    assert isinstance(confidence["top_score"], float)
+    assert confidence["score_margin"] is None
+    assert confidence["lexical_overlap"] == pytest.approx(1.0)
+    assert confidence["low_confidence"] is False
+
+
+@pytest.mark.asyncio
+async def test_confidence_metadata_marks_disjoint_weak_hit_without_filtering_it(
+    db: DatabaseManager, retriever: HybridRetriever
+) -> None:
+    target = await db.write_observation("Sony camera video purchase plan")
+    retriever._fts = _FakeRanked(1, [])
+    retriever._vector = _FakeRanked(3, [target], scores={target: 0.5})
+
+    disjoint = await retriever.search(
+        "zephyr quasar lantern", tier_limit=3, fusion="score_interp"
+    )
+    confidence = disjoint.metadata["confidence"]
+
+    # The weak hit remains visible; confidence is advisory metadata, not a filter.
+    assert disjoint.obs_ids == [target]
+    assert confidence["top_score"] == pytest.approx(0.4)  # 0.8 vector weight × 0.5
+    assert confidence["score_margin"] is None
+    assert confidence["lexical_overlap"] == pytest.approx(0.0)
+    assert confidence["low_confidence"] is True
+
+    overlapping = await retriever.search(
+        "Sony camera", tier_limit=3, fusion="score_interp"
+    )
+    assert overlapping.metadata["confidence"]["lexical_overlap"] == pytest.approx(1.0)
+    assert overlapping.metadata["confidence"]["low_confidence"] is False
+
+
+@pytest.mark.asyncio
+async def test_confidence_score_margin_for_multi_and_single_result_cases(
+    db: DatabaseManager, retriever: HybridRetriever
+) -> None:
+    first = await db.write_observation("margin alpha source")
+    second = await db.write_observation("margin beta source")
+    retriever._fts = _FakeRanked(1, [])
+    retriever._vector = _FakeRanked(
+        3, [first, second], scores={first: 0.9, second: 0.6}
+    )
+
+    multi = await retriever.search("margin", tier_limit=3, fusion="score_interp")
+    confidence = multi.metadata["confidence"]
+    assert confidence["top_score"] == pytest.approx(0.72)  # 0.8 × 0.9
+    assert confidence["score_margin"] == pytest.approx(0.24)  # 0.72 - (0.8 × 0.6)
+
+    retriever._vector = _FakeRanked(
+        3, [first, second], scores={first: 0.9, second: 0.9}
+    )
+    tied = await retriever.search("margin", tier_limit=3, fusion="score_interp")
+    assert tied.metadata["confidence"]["score_margin"] == pytest.approx(0.0)
+
+    retriever._vector = _FakeRanked(3, [first], scores={first: 0.9})
+    single = await retriever.search("margin", tier_limit=3, fusion="score_interp")
+    assert single.metadata["confidence"]["score_margin"] is None
+
+
+@pytest.mark.asyncio
+async def test_confidence_metadata_empty_search_uses_zero_evidence_sentinel(
+    retriever: HybridRetriever,
+) -> None:
+    result = await retriever.search("zzznomatchxxx", tier_limit=1)
+    confidence = result.metadata["confidence"]
+    assert result.obs_ids == []
+    assert confidence == {
+        "top_score": 0.0,
+        "score_margin": None,
+        "lexical_overlap": 0.0,
+        "low_confidence": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_confidence_time_boost_cannot_mask_absent_topical_evidence(
+    db: DatabaseManager, retriever: HybridRetriever
+) -> None:
+    """A temporal term must not flip a disjoint weak hit out of low_confidence.
+
+    Regression: fusion ordering legitimately includes the bounded +0.08 time
+    boost, but confidence gating uses the content-only topical score — a weak
+    hit with zero lexical overlap is weak regardless of time expressions.
+    """
+    target = await db.write_observation("Sony camera video purchase plan")
+    retriever._fts = _FakeRanked(1, [])
+    retriever._vector = _FakeRanked(3, [target], scores={target: 0.5})
+
+    plain = await retriever.search(
+        "zephyr quasar lantern", tier_limit=3, fusion="score_interp"
+    )
+    temporal = await retriever.search(
+        "zephyr quasar lantern today", tier_limit=3, fusion="score_interp"
+    )
+
+    assert plain.metadata["confidence"]["low_confidence"] is True
+    assert temporal.metadata["confidence"]["low_confidence"] is True
+    # Topical score is time-free; the ordering fusion score may carry the boost.
+    assert temporal.metadata["confidence"]["top_score"] == pytest.approx(
+        plain.metadata["confidence"]["top_score"]
+    )
+    # The time boost genuinely fired for "today" (target observed inside the
+    # window): fusion ordering score = topical 0.4 + 0.08 time weight, while
+    # the topical score used for gating stays at 0.4.
+    assert temporal.metadata["confidence"]["fusion_score"] == pytest.approx(0.48)
+    assert temporal.metadata["confidence"]["top_score"] == pytest.approx(0.4)

@@ -98,6 +98,9 @@ class UnavailableVectorManager:
     async def search(self, query: str, limit: int = 10) -> list[tuple[int, float]]:
         return []
 
+    async def has_any_vectors(self) -> bool:
+        return False
+
     async def delete_by_source(self, source_uri: str) -> None:
         pass
 

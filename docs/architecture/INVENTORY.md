@@ -8,7 +8,7 @@ worktree `/Users/raghav/Supermem/supermem-architecture`.
 
 supermem is a local-first personal memory system. The supported product surface is:
 
-- markdown vault indexing into lifecycle-aware SQLite FTS5, Kuzu graph, and optional vector search;
+- markdown vault indexing into lifecycle-aware SQLite FTS5, SQLite entity-graph expansion, and optional vector search;
 - retrieval through the primary FastMCP server over trusted local stdio or authenticated loopback HTTP;
 - an optional authenticated loopback Worker HTTP API/dashboard;
 - import connectors that convert external data into editable markdown in the vault;
@@ -32,11 +32,11 @@ Important constraints:
 | Legacy transport compatibility | `mcp_server/http_server.py`, `mcp_http_server.py`, `mcp_sse_server.py` | disabled fail-closed compatibility surfaces |
 | Worker transport | `worker/app.py` | FastAPI dashboard/API, startup composition, auth, backup, insights, retraction |
 | Retrieval | `supermem/retrieval/` | FTS, graph expansion, vector search, RRF hybrid fusion, optional rerank, disabled Tier 4 adapter |
-| Storage authority | `supermem/storage/database.py` | SQLite schema, lifecycle rules, FTS projection, sessions, observations, summaries, entity metadata |
-| Derived graph | `supermem/storage/graph.py` | Kuzu entity nodes and wikilink edges |
+| Storage authority | `supermem/storage/database.py` | SQLite schema, lifecycle rules, FTS projection, sessions, observations, slot revisions, exact-dedup digests, summaries, entity metadata, entity/observation edge tables |
+| Derived graph | `supermem/storage/graph.py` | Typed SQLite entity adjacency/wikilink expansion; observation-ID edges are queried through `DatabaseManager` and graph retrieval |
 | Derived vectors | `supermem/storage/vector*.py` | embedding identity/providers, sqlite-vec default backend, legacy Chroma backend, backend selection |
 | Vault indexing | `supermem/indexer/vault.py` | markdown scan, private stripping, wikilink extraction, SQLite/graph/vector projection updates, watcher |
-| Capture | `supermem/capture/` | observation writes, compression, sessions, timelines, deterministic local insights |
+| Capture | `supermem/capture/` | observation writes, write-time relative-date grounding, optional provider fact extraction, compression, sessions, timelines, deterministic local insights |
 | Models | `supermem/core/model_client.py`, `supermem/model/base.py` | model-client contract and provider implementations |
 | Privacy | `supermem/privacy/filter.py` | `<private>` stripping and private-content detection |
 | Legacy agent | `agent/` | disabled raw-vault compatibility shell and restricted local executor |
@@ -48,15 +48,37 @@ Important constraints:
 
 | State | Authoritative owner | Derived / duplicate state |
 | --- | --- | --- |
-| Observation content and lifecycle | `observations` table in SQLite | `content_fts` projection, vector chunks, graph entity links |
+| Observation content and lifecycle | `observations` table in SQLite | `content_fts` projection, vector chunks, graph entity links, canonical exact-dedup digest |
+| Observation relationships | `obs_edges` table in SQLite | graph expansion results; separate from name-keyed `entity_edges` because similarity/supersession joins observation IDs |
 | Observation retraction audit | `retraction_audit` table | none |
 | Session state and summaries | `sessions`, `summaries` tables | worker/MCP in-memory session id during process lifetime |
-| Vault source content | markdown files in configured vault | indexed `entity_content` observations, Kuzu nodes/edges, vector chunks |
-| Entity indexing metadata | `entity_metadata` table | Kuzu nodes/edges |
+| Vault source content | markdown files in configured vault | indexed `entity_content` observations, `entity_edges` adjacency, vector chunks |
+| Entity indexing metadata | `entity_metadata` table | `entity_edges` adjacency |
 | Vector embedding identity | sqlite-vec metadata or Chroma collection metadata | active provider resolution in `vector_factory.py` |
 | Runtime service objects | MCP `ServerContext`; worker module globals | duplicated composition logic across MCP and worker |
 | Configuration | intended owner `supermem/config.py` | direct `os.getenv` use in hooks, rerank, MCP transport, logging, agent settings, benchmark adapters |
 | BM-0 benchmark truth ledger | `bm0_*` tables in `supermem/local_cited_memory.py` | disposable BM-0 FTS projection |
+
+### Authoritative database versus rebuildable vector cache
+
+`supermem.db` is the authoritative SQLite database for observations, lifecycle
+state, sessions, summaries, retraction audit records, and entity-indexing
+metadata. It also physically contains projections such as `content_fts` and
+`entity_edges`; those tables are logically derived from observations/vault
+wikilinks even though they live in the authoritative file. Because the database
+runs in WAL mode, file-level copies of only `supermem.db` can omit committed
+pages still present in `supermem.db-wal`. CLI and Worker backups therefore use
+SQLite's online backup API to archive a transactionally consistent snapshot,
+and restore removes stale `-wal`/`-shm`/`-journal` sidecars before installing
+that single-file snapshot.
+
+`vectors.db` is not authoritative. It is a sqlite-vec-derived cache of embeddings
+for indexed content and may be deleted or omitted from archives. An empty or
+missing vector cache is detected by vault walks and bypasses mtime dirty-skipping
+so the cache is regenerated from the vault/authoritative database; the Worker
+`/index/rebuild` endpoint also forces a full reindex. Do not merge vectors into
+`supermem.db`: keeping the large rebuildable embedding cache separate preserves
+the lifecycle database as the small authoritative store.
 
 ## Dependency direction observed
 
@@ -85,7 +107,7 @@ Observed deviations:
 | FTS query/lifecycle access | `DatabaseManager.fts_search` and raw SQL in `supermem/hooks/inject.py` | hook bypasses lifecycle filtering and uses different query semantics. |
 | Observation writes | `DatabaseManager.write_observation` and raw SQL in `supermem/hooks/learn.py` | hook duplicates schema/FTS write logic and can drift. |
 | SQLite/FTS retrieval truth | production `DatabaseManager` and BM-0 `LocalCitedMemory` | intentionally separate benchmark truth slice, but packaged as a production-sounding top-level module. |
-| Vector manager surface | `ChromaManager`, `SqliteVecManager`, `UnavailableVectorManager` | same concept but no explicit protocol; callers still use `chroma` names/types. |
+| Vector manager surface | `ChromaManager`, `SqliteVecManager`, `UnavailableVectorManager` | explicit `VectorStore` protocol, but some caller/test naming still reflects the legacy Chroma backend. |
 | LLM clients | `supermem/model/base.py` and legacy `agent/model.py` | legacy client remains because disabled Agent shell/tests reference it; not a supported memory path. |
 | Version truth | `pyproject.toml` `0.4.0`, `supermem/__init__.py` `0.3.1`, worker FastAPI version `2.0.0` | three conflicting version sources. |
 
@@ -94,7 +116,7 @@ Observed deviations:
 - SQLite/FTS5: canonical production storage and keyword retrieval.
 - sqlite-vec: default vector store.
 - ChromaDB: optional legacy vector backend retained as an explicit compatibility backend.
-- Kuzu: optional embedded graph store.
+- SQLite recursive CTEs: entity-graph adjacency and traversal in the authoritative database.
 - fastembed: default local embedding and rerank provider.
 - OpenAI-compatible endpoints: remote/local embedding and LLM providers.
 - FastMCP stdio/loopback HTTP: primary MCP transport.

@@ -22,10 +22,12 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from pathlib import Path
 
@@ -94,11 +96,16 @@ def cmd_backup(args: argparse.Namespace) -> None:
                 tar.add(str(md), arcname=f"vault/{md.relative_to(SUPERMEM_VAULT_PATH)}")
                 print(f"  + {md.relative_to(SUPERMEM_VAULT_PATH)}", flush=True)
         if SUPERMEM_DB_PATH.exists():
-            tar.add(str(SUPERMEM_DB_PATH), arcname="supermem.db")
-            print(
-                f"  + supermem.db ({SUPERMEM_DB_PATH.stat().st_size // 1024} KB)",
-                flush=True,
-            )
+            from supermem.storage.database import backup_database_file
+
+            with tempfile.TemporaryDirectory(prefix="supermem-backup-") as tmpdir:
+                snapshot = Path(tmpdir) / "supermem.db"
+                asyncio.run(backup_database_file(SUPERMEM_DB_PATH, snapshot))
+                tar.add(str(snapshot), arcname="supermem.db")
+                print(
+                    f"  + supermem.db ({snapshot.stat().st_size // 1024} KB)",
+                    flush=True,
+                )
 
     print(f"Backup complete: {output} ({output.stat().st_size // 1024} KB)", flush=True)
 
@@ -112,6 +119,12 @@ def _safe_restore_destination(root: Path, relative_name: str) -> Path:
     if not dest.is_relative_to(root_resolved):
         raise ValueError(f"Unsafe archive member path: {relative_name!r}")
     return dest
+
+
+def _remove_sqlite_sidecars(db_path: Path) -> None:
+    """Remove stale journal/WAL sidecars before a single-file restore."""
+    for suffix in ("-wal", "-shm", "-journal"):
+        Path(f"{db_path}{suffix}").unlink(missing_ok=True)
 
 
 def cmd_restore(args: argparse.Namespace) -> None:
@@ -144,7 +157,10 @@ def cmd_restore(args: argparse.Namespace) -> None:
                 SUPERMEM_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
                 f = tar.extractfile(member)
                 if f:
-                    SUPERMEM_DB_PATH.write_bytes(f.read())
+                    snapshot = f.read()
+                    _remove_sqlite_sidecars(SUPERMEM_DB_PATH)
+                    SUPERMEM_DB_PATH.write_bytes(snapshot)
+                    _remove_sqlite_sidecars(SUPERMEM_DB_PATH)
                     print("  restored: supermem.db", flush=True)
 
     print("Restore complete.", flush=True)

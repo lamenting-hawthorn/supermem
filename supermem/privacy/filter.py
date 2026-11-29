@@ -1,6 +1,6 @@
 """PrivacyFilter — strips <private>...</private> blocks from content.
 
-Content inside <private> tags is NEVER written to SQLite, Kuzu, or Chroma and
+Content inside <private> tags is NEVER written to SQLite or vector storage and
 is removed from ordinary vault reads exposed to the restricted local executor.
 
 Apache 2.0 — original implementation.

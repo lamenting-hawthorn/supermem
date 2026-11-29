@@ -1,7 +1,7 @@
 # supermem
 
 > **Persistent AI memory without RAG** — local-first, lifecycle-aware retrieval
-> backed by SQLite FTS5, an embedded graph database, and your markdown vault.
+> backed by SQLite FTS5, a SQLite entity graph, and your markdown vault.
 
 [![PyPI](https://img.shields.io/pypi/v/supermem)](https://pypi.org/project/supermem/)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://python.org)
@@ -12,7 +12,7 @@
 
 An MCP (Model Context Protocol) server for trusted local stdio clients and
 authenticated loopback HTTP clients. It provides **persistent, structured
-memory** backed by SQLite plus an optional graph database. Supported memory
+memory** backed by SQLite, including its derived entity graph. Supported memory
 retrieval stops at lifecycle-aware tiers 1–3; raw-vault Agent navigation (Tier
 4) is unavailable until a source-aware lifecycle broker exists.
 
@@ -21,7 +21,7 @@ retrieval stops at lifecycle-aware tiers 1–3; raw-vault Agent navigation (Tier
 | Capability | What it gives you |
 |------------|-------------------|
 | **Boundary-aware retrieval** | Fast FTS5 first, graph expansion second, and optional vector search third. Every supported transport stops at Tier 3. |
-| **Local-first vault** | Markdown files remain portable and inspectable; SQLite/Kuzu/sqlite-vec indexes can be rebuilt. |
+| **Local-first vault** | Markdown files remain portable and inspectable; SQLite graph/FTS and sqlite-vec indexes can be rebuilt. |
 | **Memory lifecycle** | Observations carry provenance, confidence, sensitivity, validity, TTL, and `active`/`retracted` status metadata. |
 | **Retraction workflow** | Stale or sensitive observations can be retracted from FTS, vector-backed retrieval, timelines, and derived summaries. |
 | **Local productivity insights** | Heuristic open-task extraction, follow-up suggestions, and day summaries without an LLM call. |
@@ -100,20 +100,38 @@ Query
   ├─ optional: local cross-encoder rerank          flag-gated (SUPERMEM_RERANKER=true)
   │          re-orders the top-50 fused candidates (fastembed TextCrossEncoder)
   │
-  ├─ Tier 2: Kuzu embedded graph expansion         ~5ms    optional (install kuzu)
-  │          BFS entity expansion seeded by fused hits
+  ├─ Tier 2: SQLite entity-graph expansion         local   always available
+  │          recursive BFS entity expansion seeded by fused hits
   │
   └─ Tier 4: raw-vault Agent navigation            unavailable
              pending a source-aware lifecycle broker
 ```
 
 **Fusion rule**: FTS and vector search run in parallel and their rankings fuse
-via RRF; graph hits are appended behind the fused ranking; the optional
+with calibrated score interpolation by default (`rrf` remains an opt-in
+fallback); graph hits are appended behind the fused ranking; the optional
 reranker only re-orders the fused set. Candidate IDs are filtered through
 observation lifecycle status **after** fusion, so retracted, expired, or
 deleted memories can never surface no matter how a tier ranked them. Vector
-hits worse than `SUPERMEM_VECTOR_MAX_DISTANCE` (cosine distance, default 0.35)
-are dropped so out-of-scope queries don't return nearest-neighbour noise.
+hits worse than `SUPERMEM_VECTOR_MAX_DISTANCE` (cosine distance, default 0.55
+for the default bge-small embedder) are dropped as a generous recall floor.
+That floor is not an abstention gate: search responses also carry advisory
+`confidence` metadata (`top_score`, `score_margin`, `lexical_overlap`, and
+`low_confidence`) so callers can decide how cautiously to use weak evidence.
+`score_margin` is the gap to the second-best distinct fused source and is null
+when only one exists; `low_confidence` is true only when lexical overlap is
+below 0.15 and the top fused score is below the calibrated content midpoint.
+The metadata never filters or reorders retrieval results.
+
+Write-time enrichment is deterministic by default: relative dates are grounded
+inline against the observation/session timestamp, whitespace/case-normalized
+exact duplicates reuse the active memory, and (when vectors are available) the
+single existing write-time scan can add up to three typed `related` links.
+Semantic near-dedup and atomic fact extraction are opt-in; fact extraction uses
+an application-supplied provider seam and ships no built-in LLM client.
+Observation relationships use `obs_edges` because `entity_edges` is keyed by
+entity names, while memory similarity and supersession relationships are
+between observation IDs.
 
 ---
 
@@ -136,7 +154,7 @@ Use `retract_observation` or `POST /observations/{id}/retract` to mark stale or 
 | Tool | Parameters | Returns | Notes |
 |------|-----------|---------|-------|
 | `use_memory_agent` | `question: str` | Formatted answer | Compatibility name; uses lifecycle-aware tiers 1–3 only |
-| `supermem_hybrid` | `query: str`, `tier_limit: int = 3` | JSON with `obs_ids`, `source_tier`, `latency_ms` | Requests above 3 are capped for every transport; Tier 4 is unavailable |
+| `supermem_hybrid` | `query: str`, `tier_limit: int = 3` | JSON with `obs_ids`, `source_tier`, `latency_ms`, advisory `confidence` | Requests above 3 are capped for every transport; Tier 4 is unavailable |
 | `get_observations` | `ids: list[int]` | JSON array of observation dicts | Fetch full content for specific IDs |
 | `get_timeline` | `obs_id: int`, `window: int = 5` | JSON array of chronological observations | Context around a specific observation |
 | `list_open_tasks` | `days: int = 14`, `limit: int = 20` | JSON with likely unresolved tasks | Local heuristic open-loop inbox inspired by ambient memory tools |
@@ -188,7 +206,12 @@ summaries = await list_day_summaries(days=7)
 | `SUPERMEM_VECTOR` | `false` | Set `true` to enable the vector tier |
 | `SUPERMEM_VECTOR_BACKEND` | `""` (auto) | `sqlite` (default when sqlite-vec installed) \| `chroma` (optional `vector` extra) \| `none` |
 | `SUPERMEM_VECTORS_PATH` | beside `SUPERMEM_DB_PATH` | sqlite-vec store path (`vectors.db`) |
-| `SUPERMEM_VECTOR_MAX_DISTANCE` | `0.35` | Cosine-distance floor for vector hits (`off` disables); calibrated for the default model |
+| `SUPERMEM_VECTOR_MAX_DISTANCE` | `0.55` | Generous cosine-distance recall floor for vector hits (`off` disables); calibrated only for the default bge-small model, not an abstention gate |
+| `SUPERMEM_RESOLVE_RELATIVE_DATES` | `true` | Deterministically annotate grounded dates inline at write time (for example `yesterday [2026-11-27]`) without removing the original words |
+| `SUPERMEM_AUTO_RELATED_EDGES` | `true` | Reuse the write-time vector scan to link up to three active neighbors at cosine distance `<= 0.55` with typed `related` observation edges |
+| `SUPERMEM_EXACT_DEDUP` | `true` | Reuse an active observation of the same type when canonical case/whitespace-normalized content is identical; superseded or expired copies do not block rewrites |
+| `SUPERMEM_SEMANTIC_DEDUP` | `false` | Conservative opt-in near-dedup: vector similarity `>= 0.85` revises/supersedes the matching active memory instead of storing a duplicate |
+| `SUPERMEM_FACT_EXTRACTION` | `false` | Enable an application-injected fact-extraction provider; no LLM extractor ships or runs by default |
 | `SUPERMEM_EMBEDDING_PROVIDER` | `""` (auto) | `fastembed` (default) \| `local-endpoint` (OpenAI-compatible) |
 | `SUPERMEM_EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | Embedding model for the fastembed provider |
 | `SUPERMEM_EMBEDDING_BASE_URL` | `http://localhost:1234/v1` | Base URL for the local-endpoint provider |
@@ -200,12 +223,25 @@ summaries = await list_day_summaries(days=7)
 | `SUPERMEM_WORKER_PORT` | `37777` | HTTP dashboard port |
 | `SUPERMEM_COMPRESS_EVERY` | `50` | Observations written before LLM compression |
 | `SUPERMEM_OBS_TTL_DAYS` | `90` | Retention window for regular observations (`0` disables TTL expiry) |
+| `SUPERMEM_MAX_OBS_CHARS` | `65536` | Maximum vault-file body characters stored in one FTS observation; larger files log a warning (vectors still chunk full clean text) |
 | `OPENROUTER_API_KEY` | _(required for openrouter)_ | OpenRouter API key |
 | `ANTHROPIC_API_KEY` | _(required for claude)_ | Anthropic API key |
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama server URL |
 | `LMSTUDIO_HOST` | `http://localhost:1234` | LM Studio server URL |
 
 > **Note:** Local model inference (vLLM/CUDA) is an optional extra. Install with `pip install supermem[local]` if you need it. Not included in the default install.
+
+**Contextual embedders.** Embedders are plain callables mapping `list[str]` →
+vectors; any object with that shape can be injected as a custom provider. An
+embedder may additionally expose `embed_documents(docs: list[list[str]])` —
+the optional contextual-embedding seam used by document-aware models
+(Perplexity pplx-embed-context, Voyage-context style). When present, the
+sqlite-vec backend passes chunks grouped by parent document (one inner list
+per vault file, in upsert order) so every chunk is encoded with its document
+context; batching never splits a document across calls. Embedders without
+`embed_documents` are unaffected: they receive the exact same flattened
+`list[str]` batches as always. Query embedding is unchanged — retrieval still
+embeds queries through the plain callable/`query_embed` path.
 
 ---
 
@@ -240,11 +276,29 @@ All connectors write markdown to your vault, then automatically index the files 
 supermem serve            # Start MCP server (stdio transport, for Claude Desktop)
 supermem serve --worker   # Start MCP server + HTTP dashboard on :37777
 supermem chat             # Interactive terminal REPL (no client required)
-supermem backup           # Create timestamped .tar.gz (vault + SQLite)
+supermem backup           # Create timestamped .tar.gz (vault + consistent SQLite snapshot)
 supermem backup --output /path/to/archive.tar.gz
 supermem restore <archive.tar.gz>
 supermem connect <type> <source> [--token TOKEN] [--max-items N]
 ```
+
+### Backup and storage ownership
+
+`supermem.db` is the authoritative store for observations, lifecycle state,
+sessions, summaries, retraction audit records, and entity-indexing metadata.
+Some projections live in that same file (`content_fts` and the SQLite
+`entity_edges` adjacency projection), but `vectors.db` is different: it is only
+a rebuildable sqlite-vec embedding cache and is not required in backups.
+
+Because SQLite runs in WAL mode, copying a live `supermem.db` file by itself can
+omit committed data still in `supermem.db-wal`. Both `supermem backup` and the
+Worker `/backup` endpoint therefore use SQLite's online backup API to place a
+transactionally consistent snapshot in the archive. Restore removes stale
+`-wal`, `-shm`, and `-journal` sidecars before installing the snapshot.
+
+To rebuild `vectors.db`, delete it and reindex: vault walks detect the empty
+derived cache and regenerate vectors even when file mtimes are unchanged, while
+`POST /index/rebuild` forces a full rebuild.
 
 ---
 
@@ -259,8 +313,8 @@ Start with `supermem serve --worker` or `docker compose --profile worker up`.
 | `/sessions` | GET | Paginated session list with summaries |
 | `/observations` | GET | Active observations only; filter by session/type |
 | `/search` | POST | `{"query": "...", "tier_limit": 3}` (HTTP cap) |
-| `/index/rebuild` | POST | Reindex entire vault |
-| `/backup` | GET | Streams vault + DB as `.tar.gz` |
+| `/index/rebuild` | POST | Forces a full vault reindex, including regeneration of derived vectors |
+| `/backup` | GET | Streams vault + consistent SQLite snapshot as `.tar.gz` |
 | `/stats` | GET | `{obs_count, entity_count, session_count, db_size_mb}` |
 | `/open-tasks` | GET | Local heuristic open-loop/task extraction |
 | `/followups` | GET | Follow-up suggestions derived from recent open tasks |
@@ -284,7 +338,7 @@ issued. Clients needing persistent protocol sessions should use local stdio.
 ## Privacy and Security
 
 Wrap sensitive content in `<private>...</private>` tags. It is stripped before
-writing to any storage layer (SQLite, Kuzu, vector store). Raw Agent vault content
+writing to any storage layer (SQLite or vector store). Raw Agent vault content
 and metadata inspection are unavailable until a source-aware lifecycle broker
 exists. The restricted executor is not a hostile-code sandbox; remote execution
 remains unsupported.
@@ -322,7 +376,7 @@ uv run pytest tests/integration/ -v              # integration (real storage)
 uv run pytest tests/ --cov=supermem --cov-report=term-missing  # with coverage
 ```
 
-Coverage gate: 60% (CI enforced). Kuzu and Anthropic tests are auto-skipped if packages are not installed.
+Coverage gate: 60% (CI enforced). Anthropic tests are auto-skipped if the package is not installed.
 
 ---
 

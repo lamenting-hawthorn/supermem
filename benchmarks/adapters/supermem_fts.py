@@ -7,9 +7,8 @@ import shutil
 import time
 from pathlib import Path
 
-from supermem.logging import get_logger
 from supermem.storage.database import DatabaseManager
-from supermem.storage.graph import KuzuGraphManager
+from supermem.storage.graph import SqliteGraphStore
 from supermem.indexer.vault import VaultIndexer
 
 from benchmarks.harness_types import (
@@ -17,8 +16,6 @@ from benchmarks.harness_types import (
     CitedResult,
     Mutation,
 )
-
-log = get_logger(__name__)
 
 
 class SupermemFtsAdapter(BaseBenchmarkAdapter):
@@ -28,8 +25,7 @@ class SupermemFtsAdapter(BaseBenchmarkAdapter):
         self._workspace: Path | None = None
         self._db: DatabaseManager | None = None
         self._indexer: VaultIndexer | None = None
-        self._graph: KuzuGraphManager | None = None
-        self._graph_dir: Path | None = None
+        self._graph: SqliteGraphStore | None = None
 
     async def setup(self, workspace: Path, dataset_dir: Path) -> None:
         await self._prepare(workspace, dataset_dir)
@@ -54,13 +50,8 @@ class SupermemFtsAdapter(BaseBenchmarkAdapter):
             shutil.copyfile(md, entities / md.name)
         self._db = DatabaseManager(workspace / "bench.db")
         await self._db.init()
-        try:
-            graph_dir = workspace / "graph"
-            graph_dir.mkdir(exist_ok=True)
-            self._graph = KuzuGraphManager(graph_dir / "graph.kz")
-        except Exception as exc:
-            log.warning("bench_graph_unavailable", error=str(exc))
-            self._graph = None
+        self._graph = SqliteGraphStore(self._db)
+        self._graph.init()
 
     async def _stamp_observed_at(self, dataset_dir: Path) -> None:
         """Deterministic temporal anchor: sources may declare

@@ -1,4 +1,4 @@
-"""Vault indexer — populates SQLite and Kuzu from the markdown vault."""
+"""Vault indexer — populates SQLite graph/FTS state from the markdown vault."""
 
 from supermem.indexer.vault import VaultIndexer
 

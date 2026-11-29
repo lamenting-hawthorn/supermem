@@ -73,7 +73,7 @@ log = get_logger(__name__)
 class ServerContext:
     stores: Any = None  # MemoryStores
     db: Any = None  # DatabaseManager
-    graph: Any = None  # KuzuGraphManager
+    graph: Any = None  # GraphStore
     vector: Any = None  # VectorStore
     retriever: Any = None  # HybridRetriever
     capture: Any = None  # ObservationCapture
@@ -411,6 +411,14 @@ async def use_memory_agent(question: str, ctx: Context) -> str:
             if result.obs_ids:
                 obs_list = await _ctx.retriever.get_observations(result.obs_ids)
                 reply = _format_obs_reply(obs_list, result.source_tier)
+                confidence = result.metadata.get("confidence")
+                if isinstance(confidence, dict) and confidence.get("low_confidence"):
+                    reply += (
+                        "\n[confidence advisory: weak topical evidence for this"
+                        " query — these memories may not answer it; prefer saying"
+                        " you don't know or asking a clarifying question over"
+                        " guessing.]"
+                    )
 
                 if _ctx.capture is not None and _ctx.session_id >= 0:
                     await _ctx.capture.record(
@@ -442,12 +450,13 @@ async def supermem_hybrid(
     fusion: str | None = None,
 ) -> dict[str, Any]:
     """
-    Hybrid memory search (RRF-fused tiers) with digest-verifiable citations.
+    Hybrid memory search (calibrated fusion over tiers) with digest-verifiable citations.
 
-    Runs the lifecycle-aware tiers concurrently (FTS5 1, Kuzu graph 2,
-    vector 3) and fuses with RRF; the optional reranker only re-orders the
-    fused set. Raw Agent vault navigation (Tier 4) is unavailable until a
-    source-aware lifecycle broker exists.
+    Runs the lifecycle-aware tiers concurrently (FTS5 1, entity graph 2,
+    vector 3) and fuses them with calibrated score interpolation (default)
+    or RRF; the optional reranker only re-orders the fused set. Raw Agent
+    vault navigation (Tier 4) is unavailable until a source-aware lifecycle
+    broker exists.
 
     Args:
         query: Natural language search query.
@@ -461,10 +470,22 @@ async def supermem_hybrid(
 
     Returns:
         Structured result (MCP ``structuredContent``): obs_ids, source_tier,
-        latency_ms, and per-observation ``citation`` objects carrying
-        source_uri/source_span, the sha256 source digest (recomputable from
-        the vault file), the stored content digest, and ``verified`` flags.
-        Re-verify any citation later with the ``verify_citation`` tool.
+        latency_ms, advisory ``confidence`` metadata (top_score, score_margin,
+        lexical_overlap, low_confidence; score_margin is null with one distinct
+        fused source), and per-observation ``citation``
+        objects carrying source_uri/source_span, the sha256 source digest
+        (recomputable from the vault file), the stored content digest, and
+        ``verified`` flags. Confidence metadata is advisory only and never
+        filters retrieval: ``low_confidence=True`` means the top result has
+        weak topical evidence (little query-term overlap AND a topical score
+        below the calibrated midpoint) — prefer answering "I don't know",
+        asking a clarifying question, or verifying with ``verify_citation``
+        rather than treating it as a reliable memory. ``low_confidence=False``
+        is NOT proof of answerability: incidental shared vocabulary can clear
+        the overlap check. ``top_score`` is the content-only topical score;
+        ``fusion_score`` (when present) is the ordering score including any
+        bounded time-window boost. Re-verify any citation later with the
+        ``verify_citation`` tool.
     """
     denial = _guard_tool(ctx, "supermem_hybrid")
     if denial:
@@ -489,10 +510,10 @@ async def supermem_hybrid(
             else []
         )
 
-        return {
+        response: dict[str, Any] = {
             "query": query,
             "source_tier": result.source_tier,
-            "tier_label": {1: "FTS5", 2: "Kuzu graph", 3: "vector"}.get(
+            "tier_label": {1: "FTS5", 2: "entity graph", 3: "vector"}.get(
                 result.source_tier, "none"
             ),
             "latency_ms": round(result.latency_ms, 1),
@@ -506,6 +527,10 @@ async def supermem_hybrid(
                 for o in obs_list
             ],
         }
+        confidence = result.metadata.get("confidence")
+        if isinstance(confidence, dict):
+            response["confidence"] = confidence
+        return response
     except Exception as exc:
         log.warning("supermem_hybrid_error", error=str(exc))
         return {"error": str(exc), "obs_ids": []}
@@ -540,6 +565,7 @@ async def supermem_remember(
             slot_key=slot_key,
             replaces_obs_id=replaces_obs_id,
             expected_obs_id=expected_obs_id,
+            session_id=_ctx.session_id if _ctx.session_id >= 0 else None,
             confidence=confidence,
             sensitivity=sensitivity,
         )
@@ -810,9 +836,10 @@ async def retract_observation(
 async def _startup() -> None:
     """Initialise storage, indexer, retriever, and session on server start.
 
-    Critical failures (database unavailable) are re-raised so the caller knows
-    the server is non-functional. Non-critical failures (graph, vector, vault
-    indexer) are logged and the server continues in degraded mode.
+    Critical failures (database and its embedded entity graph unavailable) are
+    re-raised so the caller knows the server is non-functional. Non-critical
+    failures (vector, vault indexer) are logged and the server continues in
+    degraded mode.
     """
     from supermem.composition import open_memory_stores
     from supermem.capture.session import SessionManager
@@ -821,7 +848,8 @@ async def _startup() -> None:
     from supermem.indexer.vault import VaultIndexer
 
     # Canonical store wiring: database failure is critical and propagates;
-    # graph/vector degradation policy is owned by the composition module.
+    # the entity graph shares that database lifecycle, while vector degradation
+    # policy is owned by the composition module.
     _ctx.stores = await open_memory_stores()
     _ctx.db = _ctx.stores.db
     _ctx.graph = _ctx.stores.graph

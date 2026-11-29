@@ -5,7 +5,7 @@ operations for the storage substrate shared by the MCP server and the
 Worker HTTP API:
 
 - database initialisation is critical — failure propagates;
-- graph/vector initialisation degrade gracefully (logged, never fatal);
+- graph state shares the database lifecycle; vector initialisation degrades gracefully;
 - the hybrid retriever is wired from the same instances;
 - retraction is a cross-store operation: lifecycle status in SQLite first,
   vector cleanup after, and vector failure never undoes a retraction.
@@ -20,12 +20,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from supermem.capture.fact_extractor import FactExtractor, invoke_fact_extractor
+from supermem.capture.relative_dates import resolve_relative_dates
+from supermem.config import (
+    auto_related_edges_enabled_from_env,
+    exact_dedup_enabled_from_env,
+    fact_extraction_enabled_from_env,
+    resolve_relative_dates_enabled_from_env,
+    semantic_dedup_enabled_from_env,
+)
+from supermem.core.graph_store import GraphStore
 from supermem.core.vector_store import VectorStore
 from supermem.logging import get_logger
 from supermem.privacy import PrivacyFilter
 from supermem.retrieval.hybrid import HybridRetriever
-from supermem.storage.database import DatabaseManager
-from supermem.storage.graph import KuzuGraphManager
+from supermem.storage.database import DatabaseManager, normalized_content_hash
+from supermem.storage.graph import SqliteGraphStore
 from supermem.storage.vector_factory import create_vector_manager
 
 log = get_logger(__name__)
@@ -36,9 +46,10 @@ class MemoryStores:
     """The wired storage substrate: stores plus their fused retriever."""
 
     db: DatabaseManager
-    graph: KuzuGraphManager
+    graph: GraphStore
     vector: VectorStore | None
     retriever: HybridRetriever
+    fact_extractor: FactExtractor | None = None
 
     async def retract_observation(self, obs_id: int, reason: str | None = None) -> bool:
         """Retract an observation across every store.
@@ -82,9 +93,65 @@ class MemoryStores:
         committed supersession.
         """
         content = PrivacyFilter.strip(content)
+        # The session-timestamp lookup costs one SELECT; skip it entirely when
+        # neither consumer (date resolution, fact extraction) is enabled so
+        # OFF truly means OFF on the hot write path.
+        reference_ts: float | None = None
+        if (
+            resolve_relative_dates_enabled_from_env()
+            or fact_extraction_enabled_from_env()
+        ):
+            reference_ts = await self.db.reference_timestamp_for_write(
+                session_id=session_id,
+                observed_at=observed_at,
+            )
+        if resolve_relative_dates_enabled_from_env():
+            # Resolve before vector search/upsert so all representations carry
+            # the same grounded text. Database writes repeat the transform as a
+            # safety net for direct capture/watcher callers; it is idempotent.
+            content = resolve_relative_dates(content, reference_ts)
+
+        exact_hash = normalized_content_hash(content)
+        # Exact dedup applies only to plain captures: revision writes carrying
+        # replaces_obs_id/expected_obs_id/slot_key must always execute their
+        # CAS/supersession semantics, even if the content duplicates an active
+        # row elsewhere. The in-transaction recheck in write_belief_update is
+        # gated identically.
+        exact_dedup = (
+            exact_dedup_enabled_from_env()
+            and replaces_obs_id is None
+            and expected_obs_id is None
+            and slot_key is None
+        )
+        if exact_dedup:
+            duplicate = await self.db.find_active_observation_by_normalized_hash(
+                exact_hash, obs_type=obs_type
+            )
+            if duplicate is not None:
+                log.debug("exact_write_dedup", obs_id=duplicate["id"])
+                return {
+                    "obs_id": int(duplicate["id"]),
+                    "superseded_ids": [],
+                    "conflict_candidates": [],
+                    "exact_duplicate": True,
+                    "semantic_duplicate_of": None,
+                    "fact_ids": [],
+                }
+
         conflict_candidates: list[dict[str, Any]] = []
+        related_candidates: list[tuple[int, float]] = []
+        auto_related = auto_related_edges_enabled_from_env()
+        semantic_dedup = (
+            semantic_dedup_enabled_from_env()
+            and replaces_obs_id is None
+            and expected_obs_id is None
+        )
+        semantic_target: dict[str, Any] | None = None
         if self.vector is not None and self.vector.available:
             try:
+                # This existing conflict scan is also the one and only vector
+                # search used for auto-related linking; no extra retrieval is
+                # introduced on the write path.
                 vector_hits = await self.vector.search(content, limit=5)
                 candidate_ids = [oid for oid, _dist in vector_hits]
                 active_ids = set(await self.db.active_obs_ids(candidate_ids))
@@ -93,16 +160,51 @@ class MemoryStores:
                     for row in await self.db.get_observations(list(active_ids))
                 }
                 seen_candidates: set[int] = set()
-                for oid, dist in vector_hits:
+                seen_related: set[int] = set()
+                for hit_index, (oid, dist) in enumerate(vector_hits):
                     similarity = 1.0 - float(dist)
                     row = rows_by_id.get(oid)
+                    candidate_active = oid in active_ids and row is not None
+                    same_slot = bool(
+                        slot_key is not None
+                        and row is not None
+                        and row.get("slot_key") == slot_key
+                    )
+                    row_slot = row.get("slot_key") if row is not None else None
+                    # Conservative slot discipline: an explicit caller slot may
+                    # only dedup into that same slot; unslotted writes may
+                    # adopt whichever slot the near-duplicate already owns.
+                    slot_compatible = slot_key is None or row_slot == slot_key
+                    if (
+                        semantic_dedup
+                        and semantic_target is None
+                        and candidate_active
+                        and row is not None
+                        and row.get("type") == obs_type
+                        and not same_slot
+                        and slot_compatible
+                        and similarity >= 0.85
+                    ):
+                        semantic_target = row
+                    if (
+                        auto_related
+                        and hit_index < 3
+                        and candidate_active
+                        and oid not in seen_related
+                        and len(related_candidates) < 3
+                        and float(dist) <= 0.55
+                        and oid != replaces_obs_id
+                        and not same_slot
+                    ):
+                        seen_related.add(oid)
+                        related_candidates.append((oid, similarity))
                     if (
                         oid in seen_candidates
-                        or oid not in active_ids
+                        or not candidate_active
                         or row is None
                         or similarity < conflict_threshold
                         or oid == replaces_obs_id
-                        or (slot_key is not None and row.get("slot_key") == slot_key)
+                        or same_slot
                     ):
                         continue
                     seen_candidates.add(oid)
@@ -117,6 +219,24 @@ class MemoryStores:
             except Exception as exc:
                 log.warning("belief_conflict_scan_failed", error=str(exc))
 
+        semantic_duplicate_of: int | None = None
+        if semantic_target is not None:
+            semantic_duplicate_of = int(semantic_target["id"])
+            target_slot = semantic_target.get("slot_key")
+            if slot_key is None and target_slot:
+                slot_key = str(target_slot)
+            replaces_obs_id = semantic_duplicate_of
+            conflict_candidates = [
+                candidate
+                for candidate in conflict_candidates
+                if int(candidate["id"]) != semantic_duplicate_of
+            ]
+            related_candidates = [
+                (oid, similarity)
+                for oid, similarity in related_candidates
+                if oid != semantic_duplicate_of
+            ]
+
         new_id, superseded_ids = await self.db.write_belief_update(
             content,
             session_id=session_id,
@@ -130,6 +250,8 @@ class MemoryStores:
             slot_key=slot_key,
             replaces_obs_id=replaces_obs_id,
             expected_obs_id=expected_obs_id,
+            related_observations=related_candidates if auto_related else None,
+            exact_dedup_normalized_hash=exact_hash if exact_dedup else None,
         )
 
         if self.vector is not None and self.vector.available:
@@ -149,10 +271,51 @@ class MemoryStores:
                         error=str(exc),
                     )
 
+        fact_ids: list[int] = []
+        if (
+            fact_extraction_enabled_from_env()
+            and self.fact_extractor is not None
+            and obs_type == "observation"
+        ):
+            try:
+                # reference_ts is guaranteed non-None here: the lazy lookup
+                # above runs whenever fact extraction is enabled.
+                assert reference_ts is not None
+                facts = await invoke_fact_extractor(
+                    self.fact_extractor, content, reference_ts
+                )
+            except Exception as exc:
+                log.warning("fact_extraction_failed", obs_id=new_id, error=str(exc))
+            else:
+                for fact in facts:
+                    try:
+                        fact_result = await self.write_observation_with_revision(
+                            fact.text,
+                            slot_key=fact.slot_key,
+                            session_id=session_id,
+                            tool_name=tool_name,
+                            obs_type="fact",
+                            source_id=str(new_id),
+                            observed_at=(
+                                fact.observed_at
+                                if fact.observed_at is not None
+                                else reference_ts
+                            ),
+                            confidence=confidence,
+                            trust_level=trust_level,
+                            sensitivity=sensitivity,
+                        )
+                        fact_ids.append(int(fact_result["obs_id"]))
+                    except Exception as exc:
+                        log.warning("fact_write_failed", obs_id=new_id, error=str(exc))
+
         return {
             "obs_id": new_id,
             "superseded_ids": superseded_ids,
             "conflict_candidates": conflict_candidates,
+            "exact_duplicate": False,
+            "semantic_duplicate_of": semantic_duplicate_of,
+            "fact_ids": fact_ids,
         }
 
     async def close(self) -> None:
@@ -161,22 +324,20 @@ class MemoryStores:
 
 async def open_memory_stores(
     db_path: Path | None = None,
-    graph_path: Path | None = None,
+    *,
+    fact_extractor: FactExtractor | None = None,
 ) -> MemoryStores:
     """Open the canonical store stack with consistent degradation policy.
 
-    Database failure is critical and propagates; graph and vector failures
-    are logged and degrade to unavailable/None so a partial backend never
-    prevents the memory system from serving.
+    Database failure is critical and propagates. The entity graph shares the
+    database lifecycle; vector failure is logged and degrades to None so a
+    partial backend never prevents the memory system from serving.
     """
     db = DatabaseManager(db_path)
     await db.init()
 
-    graph = KuzuGraphManager(graph_path)
-    try:
-        graph.init()
-    except Exception as exc:
-        log.warning("graph_init_failed", error=str(exc))
+    graph = SqliteGraphStore(db)
+    graph.init()
 
     vector = create_vector_manager()
     try:
@@ -186,4 +347,10 @@ async def open_memory_stores(
         vector = None
 
     retriever = HybridRetriever(db=db, graph=graph, vector=vector)
-    return MemoryStores(db=db, graph=graph, vector=vector, retriever=retriever)
+    return MemoryStores(
+        db=db,
+        graph=graph,
+        vector=vector,
+        retriever=retriever,
+        fact_extractor=fact_extractor,
+    )

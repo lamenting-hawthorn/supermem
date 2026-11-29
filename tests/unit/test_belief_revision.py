@@ -13,7 +13,7 @@ from supermem.composition import MemoryStores
 from supermem.errors import ConflictError
 from supermem.retrieval.hybrid import HybridRetriever
 from supermem.storage.database import DatabaseManager
-from supermem.storage.graph import KuzuGraphManager
+from supermem.storage.graph import SqliteGraphStore
 
 
 @pytest_asyncio.fixture
@@ -24,9 +24,9 @@ async def db(tmp_path: Path) -> DatabaseManager:
     await database.close()
 
 
-@pytest.fixture
-def graph(tmp_path: Path) -> KuzuGraphManager:
-    manager = KuzuGraphManager(tmp_path / "graph")
+@pytest_asyncio.fixture
+async def graph(db: DatabaseManager) -> SqliteGraphStore:
+    manager = SqliteGraphStore(db)
     manager.init()
     return manager
 
@@ -160,7 +160,7 @@ class FakeVector:
 
 
 def stores_for(
-    db: DatabaseManager, graph: KuzuGraphManager, vector: FakeVector | None
+    db: DatabaseManager, graph: SqliteGraphStore, vector: FakeVector | None
 ) -> MemoryStores:
     return MemoryStores(
         db=db,
@@ -172,7 +172,7 @@ def stores_for(
 
 @pytest.mark.asyncio
 async def test_revision_write_surfaces_conflicts_and_syncs_vectors(
-    db: DatabaseManager, graph: KuzuGraphManager
+    db: DatabaseManager, graph: SqliteGraphStore
 ) -> None:
     unrelated = await db.write_observation("user prefers dark themes in editors")
     same_slot, _ = await db.write_belief_update(
@@ -198,7 +198,7 @@ async def test_revision_write_surfaces_conflicts_and_syncs_vectors(
 
 @pytest.mark.asyncio
 async def test_duplicate_vector_chunk_hits_produce_one_conflict_candidate(
-    db: DatabaseManager, graph: KuzuGraphManager
+    db: DatabaseManager, graph: SqliteGraphStore
 ) -> None:
     existing = await db.write_observation("user prefers keyboard-driven editing")
     vector = FakeVector([(existing, 0.1), (existing, 0.15)])
@@ -252,7 +252,7 @@ async def test_superseded_valid_until_uses_revision_temporal_timestamp(
 
 @pytest.mark.asyncio
 async def test_vector_delete_failure_does_not_undo_sqlite_supersession(
-    db: DatabaseManager, graph: KuzuGraphManager
+    db: DatabaseManager, graph: SqliteGraphStore
 ) -> None:
     old, _ = await db.write_belief_update("deploy target is staging", slot_key="deploy")
     vector = FakeVector([], fail_delete=True)
@@ -266,7 +266,7 @@ async def test_vector_delete_failure_does_not_undo_sqlite_supersession(
 
 @pytest.mark.asyncio
 async def test_h5_slot_revision_eliminates_stale_fact_recall(
-    db: DatabaseManager, graph: KuzuGraphManager
+    db: DatabaseManager, graph: SqliteGraphStore
 ) -> None:
     slots = [f"fact{i}" for i in range(20)]
     revised_ids: dict[str, int] = {}
@@ -315,7 +315,11 @@ async def test_h5_slot_revision_eliminates_stale_fact_recall(
             )
         for i in range(100):
             await append_db.write_observation(f"distractor memory {i} ordinary notes")
-        append_retriever = HybridRetriever(db=append_db, graph=graph, vector=None)
+        append_graph = SqliteGraphStore(append_db)
+        append_graph.init()
+        append_retriever = HybridRetriever(
+            db=append_db, graph=append_graph, vector=None
+        )
         stale_surfaces = 0
         for index, slot in enumerate(slots):
             result = await append_retriever.search(
@@ -333,7 +337,7 @@ async def test_h5_slot_revision_eliminates_stale_fact_recall(
 
 @pytest.mark.asyncio
 async def test_mcp_remember_history_auth_and_conflict(
-    db: DatabaseManager, graph: KuzuGraphManager, monkeypatch: pytest.MonkeyPatch
+    db: DatabaseManager, graph: SqliteGraphStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     stores = stores_for(db, graph, None)
     old_stores, old_db = srv._ctx.stores, srv._ctx.db
@@ -438,7 +442,7 @@ async def test_revision_schema_migrates_existing_database(tmp_path: Path) -> Non
 
 @pytest.mark.asyncio
 async def test_revision_write_never_persists_private_content_to_vectors(
-    db: DatabaseManager, graph: KuzuGraphManager
+    db: DatabaseManager, graph: SqliteGraphStore
 ) -> None:
     vector = FakeVector([])
     result = await stores_for(db, graph, vector).write_observation_with_revision(

@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import io
 import tarfile
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -48,10 +49,10 @@ from supermem.config import (
 from supermem.indexer.vault import VaultIndexer
 from supermem.logging import get_logger
 from supermem.retrieval.hybrid import HybridRetriever
-from supermem.storage.database import DatabaseManager
-from supermem.storage.graph import KuzuGraphManager
+from supermem.storage.database import DatabaseManager, backup_database_file
 from supermem import __version__ as supermem_version
 from supermem.composition import MemoryStores, open_memory_stores
+from supermem.core.graph_store import GraphStore
 from supermem.core.vector_store import VectorStore
 
 log = get_logger(__name__)
@@ -60,7 +61,7 @@ log = get_logger(__name__)
 
 _stores: MemoryStores | None = None
 _db: DatabaseManager | None = None
-_graph: KuzuGraphManager | None = None
+_graph: GraphStore | None = None
 _vector: VectorStore | None = None
 _retriever: HybridRetriever | None = None
 
@@ -129,7 +130,7 @@ async def oauth_protected_resource_metadata(request: Request) -> JSONResponse:
 @app.get("/health")
 async def health() -> JSONResponse:
     db_ok = await _db.health() if _db else False
-    graph_ok = _graph.available if _graph else False
+    graph_ok = db_ok if _graph else False
     vector_ok = _vector.available if _vector else False
     status = "ok" if db_ok else "degraded"
     return JSONResponse(
@@ -197,25 +198,27 @@ async def search(
         obs_list = (
             await _retriever.get_observations(result.obs_ids) if result.obs_ids else []
         )
-        return JSONResponse(
-            {
-                "query": body.query,
-                "source_tier": result.source_tier,
-                "tier_label": {1: "FTS5", 2: "graph", 3: "vector"}.get(
-                    result.source_tier, "none"
-                ),
-                "latency_ms": round(result.latency_ms, 1),
-                "obs_ids": result.obs_ids,
-                "observations": [
-                    {
-                        "id": o.get("id"),
-                        "content": o.get("content", ""),
-                        "type": o.get("type"),
-                    }
-                    for o in obs_list
-                ],
-            }
-        )
+        payload: dict[str, Any] = {
+            "query": body.query,
+            "source_tier": result.source_tier,
+            "tier_label": {1: "FTS5", 2: "graph", 3: "vector"}.get(
+                result.source_tier, "none"
+            ),
+            "latency_ms": round(result.latency_ms, 1),
+            "obs_ids": result.obs_ids,
+            "observations": [
+                {
+                    "id": o.get("id"),
+                    "content": o.get("content", ""),
+                    "type": o.get("type"),
+                }
+                for o in obs_list
+            ],
+        }
+        confidence = result.metadata.get("confidence")
+        if isinstance(confidence, dict):
+            payload["confidence"] = confidence
+        return JSONResponse(payload)
     except Exception as exc:
         raise HTTPException(500, str(exc))
 
@@ -296,7 +299,7 @@ async def rebuild_index(_: None = Depends(_require_auth)) -> JSONResponse:
         indexer = VaultIndexer(
             db=_db, graph=_graph, vector=_vector, vault_path=SUPERMEM_VAULT_PATH
         )
-        count = await asyncio.wait_for(indexer.walk(), timeout=300)
+        count = await asyncio.wait_for(indexer.walk(force=True), timeout=300)
         return JSONResponse({"status": "ok", "files_indexed": count})
     except asyncio.TimeoutError:
         raise HTTPException(504, "Index rebuild timed out (>300s)")
@@ -312,8 +315,8 @@ async def backup(_: None = Depends(_require_auth)) -> StreamingResponse:
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"supermem_backup_{timestamp}.tar.gz"
 
-    def _generate():
-        buf = io.BytesIO()
+    def _build_archive(buf: io.BytesIO, snapshot_path: Path | None) -> bytes:
+        """Synchronously build the tar.gz payload (runs in a worker thread)."""
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
             # Add vault markdown files
             if SUPERMEM_VAULT_PATH.exists():
@@ -325,11 +328,25 @@ async def backup(_: None = Depends(_require_auth)) -> StreamingResponse:
                         )
                     except Exception:
                         pass
-            # Add SQLite DB snapshot
-            if SUPERMEM_DB_PATH.exists():
-                tar.add(str(SUPERMEM_DB_PATH), arcname="supermem.db")
+            if snapshot_path is not None:
+                tar.add(str(snapshot_path), arcname="supermem.db")
         buf.seek(0)
-        yield buf.read()
+        return buf.read()
+
+    buf = io.BytesIO()
+    with tempfile.TemporaryDirectory(prefix="supermem-backup-") as tmpdir:
+        # Take a transactionally consistent SQLite snapshot first. Copying the
+        # base file directly would silently omit committed pages still in its WAL.
+        snapshot: Path | None = None
+        if SUPERMEM_DB_PATH.exists():
+            snapshot = Path(tmpdir) / "supermem.db"
+            await backup_database_file(SUPERMEM_DB_PATH, snapshot)
+        # Vault walking, file reads, and gzip compression are blocking work;
+        # keep them off the event loop so other endpoints stay responsive.
+        payload = await asyncio.to_thread(_build_archive, buf, snapshot)
+
+    def _generate():
+        yield payload
 
     return StreamingResponse(
         _generate(),
