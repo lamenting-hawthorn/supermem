@@ -548,6 +548,8 @@ async def test_confidence_metadata_empty_search_uses_zero_evidence_sentinel(
         "score_margin": None,
         "lexical_overlap": 0.0,
         "low_confidence": True,
+        "missing_focal_terms": [],
+        "focal_coverage": 0.0,
     }
 
 
@@ -583,3 +585,108 @@ async def test_confidence_time_boost_cannot_mask_absent_topical_evidence(
     # the topical score used for gating stays at 0.4.
     assert temporal.metadata["confidence"]["fusion_score"] == pytest.approx(0.48)
     assert temporal.metadata["confidence"]["top_score"] == pytest.approx(0.4)
+
+
+def test_focal_terms_and_entity_substitution_abstention_signal() -> None:
+    from supermem.retrieval.confidence import confidence_metadata, focal_terms
+
+    # Entity-substitution _abs: shared topic tokens ("bake", "birthday", "party")
+    # with substituted focal entity ("uncle's" vs "mom's").
+    query = "What did I bake for my uncle's birthday party?"
+    assert "uncle" in focal_terms(query)
+    assert "what" not in focal_terms(query)
+
+    abs_meta = confidence_metadata(
+        query=query,
+        top_text="I baked a cake for my mom's birthday party.",
+        top_score=0.60,
+        score_margin=0.05,
+        score_midpoint=0.5,
+    )
+    assert abs_meta["missing_focal_terms"] == ["uncle"]
+    assert abs_meta["focal_coverage"] == pytest.approx(0.75)
+    # Single common-noun miss (3/4 = 0.75 >= 0.5) surfaces missing_focal_terms
+    # as advisory metadata without false-triggering low_confidence on normal
+    # single-word paraphrases.
+    assert abs_meta["low_confidence"] is False
+
+    # Genuine match with possessive/plural normalization ("uncle" matches "uncle's",
+    # "museums" matches "museum").
+    match_meta = confidence_metadata(
+        query=query,
+        top_text="I baked a chocolate cake for my uncle's birthday party.",
+        top_score=0.60,
+        score_margin=0.12,
+        score_midpoint=0.5,
+    )
+    assert match_meta["missing_focal_terms"] == []
+    assert match_meta["focal_coverage"] == pytest.approx(1.0)
+    assert match_meta["low_confidence"] is False
+
+    plural_meta = confidence_metadata(
+        query="Which museums in Paris did I visit?",
+        top_text="I visited an art museum in Paris last spring.",
+        top_score=0.62,
+        score_margin=0.10,
+        score_midpoint=0.5,
+    )
+    assert plural_meta["missing_focal_terms"] == []
+    assert plural_meta["focal_coverage"] == pytest.approx(1.0)
+    assert plural_meta["low_confidence"] is False
+
+    # Country substitution ("Korea" vs "Japan") flags low_confidence.
+    country_meta = confidence_metadata(
+        query="What souvenirs did I buy during my trip to Korea?",
+        top_text="I bought ceramic tea cups during my trip to Japan.",
+        top_score=0.58,
+        score_margin=0.04,
+        score_midpoint=0.5,
+    )
+    assert "korea" in country_meta["missing_focal_terms"]
+    assert country_meta["low_confidence"] is True
+
+    # Query with no focal terms against non-empty text reports full coverage.
+    generic_meta = confidence_metadata(
+        query="what did she tell him?",
+        top_text="Some general note.",
+        top_score=0.6,
+        score_margin=None,
+        score_midpoint=0.5,
+    )
+    assert generic_meta["missing_focal_terms"] == []
+    assert generic_meta["focal_coverage"] == pytest.approx(1.0)
+    assert generic_meta["low_confidence"] is False
+
+    # Empty top_text sentinel is consistent.
+    empty_meta = confidence_metadata(
+        query=query,
+        top_text="",
+        top_score=0.0,
+        score_margin=None,
+        score_midpoint=0.5,
+    )
+    assert empty_meta["missing_focal_terms"] == []
+    assert empty_meta["focal_coverage"] == pytest.approx(0.0)
+    assert empty_meta["low_confidence"] is True
+
+
+@pytest.mark.asyncio
+async def test_focal_coverage_is_advisory_and_never_drops_results(
+    db: DatabaseManager, retriever: HybridRetriever
+) -> None:
+    target = await db.write_observation(
+        "I spent two wonderful weeks traveling across Japan."
+    )
+    retriever._fts = _FakeRanked(1, [])
+    retriever._vector = _FakeRanked(3, [target], scores={target: 0.72})
+
+    result = await retriever.search(
+        "How long was I in Korea for?",
+        tier_limit=3,
+        fusion="score_interp",
+    )
+    assert result.obs_ids == [target]
+    conf = result.metadata["confidence"]
+    assert "korea" in conf["missing_focal_terms"]
+    assert conf["focal_coverage"] == pytest.approx(0.0)
+    assert conf["low_confidence"] is True

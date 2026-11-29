@@ -25,6 +25,7 @@ class ExtractedFact:
     text: str
     slot_key: str | None = None
     observed_at: float | None = None
+    obs_type: str = "fact"
 
 
 @runtime_checkable
@@ -68,11 +69,13 @@ def coerce_extracted_facts(items: FactResult) -> list[ExtractedFact]:
         if not text:
             continue
         slot_key_text = fact.slot_key.strip() if fact.slot_key else ""
+        obs_type_text = fact.obs_type.strip() if fact.obs_type else ""
         facts.append(
             ExtractedFact(
                 text=text,
                 slot_key=slot_key_text or None,
                 observed_at=fact.observed_at,
+                obs_type=obs_type_text or "fact",
             )
         )
     return facts
