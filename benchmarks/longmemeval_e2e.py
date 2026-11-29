@@ -434,8 +434,9 @@ class OpenAICompatibleJudge:
         base_url: str,
         api_key: str,
         model: str,
-        timeout_s: float = 60.0,
+        timeout_s: float = 120.0,
         extra_headers: dict[str, str] | None = None,
+        max_retries: int = 3,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         from supermem.retrieval.verifier import default_provider_headers
@@ -444,6 +445,7 @@ class OpenAICompatibleJudge:
         self._api_key = api_key
         self._model = model
         self._timeout_s = float(timeout_s)
+        self._max_retries = max(1, int(max_retries))
         self._extra_headers = default_provider_headers(
             self._base_url, extra_headers=extra_headers
         )
@@ -465,13 +467,29 @@ class OpenAICompatibleJudge:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
         url = f"{self._base_url}/chat/completions"
-        if self._client is not None:
-            response = await self._client.post(
-                url, json=payload, headers=headers, timeout=self._timeout_s
-            )
-        else:
-            async with httpx.AsyncClient(timeout=self._timeout_s) as client:
-                response = await client.post(url, json=payload, headers=headers)
+        response: httpx.Response | None = None
+        for attempt in range(self._max_retries):
+            try:
+                if self._client is not None:
+                    response = await self._client.post(
+                        url, json=payload, headers=headers, timeout=self._timeout_s
+                    )
+                else:
+                    async with httpx.AsyncClient(timeout=self._timeout_s) as client:
+                        response = await client.post(url, json=payload, headers=headers)
+                if (
+                    response.status_code in (429, 500, 502, 503, 504)
+                    and attempt + 1 < self._max_retries
+                ):
+                    await asyncio.sleep(2.0 * (attempt + 1))
+                    continue
+                break
+            except (httpx.TimeoutException, httpx.TransportError):
+                if attempt + 1 < self._max_retries:
+                    await asyncio.sleep(2.0 * (attempt + 1))
+                    continue
+                raise
+        assert response is not None
 
         if response.is_error:
             detail = (response.text or "").strip()[:300]

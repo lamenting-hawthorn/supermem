@@ -8,6 +8,7 @@ Callers that want grounded answer generation + explicit abstention invoke
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -284,10 +285,11 @@ class OpenAICompatibleVerifier:
         base_url: str | None = None,
         api_key: str | None = None,
         model: str | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float = 120.0,
         temperature: float = 0.0,
         max_tokens: int = 2048,
         use_json_mode: bool = True,
+        max_retries: int = 3,
         extra_headers: dict[str, str] | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -298,6 +300,7 @@ class OpenAICompatibleVerifier:
         self._temperature = float(temperature)
         self._max_tokens = int(max_tokens)
         self._use_json_mode = bool(use_json_mode)
+        self._max_retries = max(1, int(max_retries))
         self._session_id = f"supermem-{uuid.uuid4().hex[:16]}"
         self._extra_headers = default_provider_headers(
             self._base_url,
@@ -355,12 +358,36 @@ class OpenAICompatibleVerifier:
         url = f"{self._base_url}/chat/completions"
 
         async def _post(body_payload: dict[str, Any]) -> httpx.Response:
-            if self._client is not None:
-                return await self._client.post(
-                    url, json=body_payload, headers=headers, timeout=self._timeout_s
-                )
-            async with httpx.AsyncClient(timeout=self._timeout_s) as client:
-                return await client.post(url, json=body_payload, headers=headers)
+            last_exc: Exception | None = None
+            for attempt in range(self._max_retries):
+                try:
+                    if self._client is not None:
+                        resp = await self._client.post(
+                            url,
+                            json=body_payload,
+                            headers=headers,
+                            timeout=self._timeout_s,
+                        )
+                    else:
+                        async with httpx.AsyncClient(timeout=self._timeout_s) as client:
+                            resp = await client.post(
+                                url, json=body_payload, headers=headers
+                            )
+                    if (
+                        resp.status_code in (429, 500, 502, 503, 504)
+                        and attempt + 1 < self._max_retries
+                    ):
+                        await asyncio.sleep(2.0 * (attempt + 1))
+                        continue
+                    return resp
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    last_exc = exc
+                    if attempt + 1 < self._max_retries:
+                        await asyncio.sleep(2.0 * (attempt + 1))
+                        continue
+                    raise
+            assert last_exc is not None
+            raise last_exc
 
         response = await _post(payload)
         if response.status_code == 400 and "response_format" in payload:
