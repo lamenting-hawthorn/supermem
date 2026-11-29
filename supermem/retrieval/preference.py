@@ -22,7 +22,7 @@ _PREFERENCE_QUERY_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bany\s+(?:good\s+)?(?:recommendations?|suggestions?)\b",
+        r"\bany\s+(?:\w+\s+)?(?:recommendations?|suggestions?|tips|advice)\b",
         re.IGNORECASE,
     ),
     re.compile(
@@ -37,13 +37,13 @@ _PREFERENCE_QUERY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\bfor\s+me\s+to\s+"
         r"(?:watch|read|listen|visit|try|eat|play|check\s+out|explore|"
-        r"buy|cook|make|use|learn)\b",
+        r"buy|cook|make|use|learn|serve)\b",
         re.IGNORECASE,
     ),
     re.compile(
         r"\bwhat\s+(?:should|could|can)\s+i\s+"
         r"(?:watch|read|eat|buy|try|play|visit|listen|cook|get|wear|use|"
-        r"check\s+out)\b",
+        r"serve|bake|check\s+out)\b",
         re.IGNORECASE,
     ),
     re.compile(
@@ -52,11 +52,17 @@ _PREFERENCE_QUERY_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"\bwhat\s+(?:are\s+)?some\s+(?:good\s+)?"
-        r"(?:recommendations?|suggestions?)\b",
+        r"(?:recommendations?|suggestions?|tips|advice)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bdo\s+you\s+have\s+any\s+" r"(?:recommendations?|suggestions?|tips|ideas)\b",
+        r"\bdo\s+you\s+have\s+any\s+(?:\w+\s+)?"
+        r"(?:recommendations?|suggestions?|tips|ideas|advice)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:trying\s+to\s+decide\s+whether|what\s+do\s+you\s+think\b|"
+        r"good\s+idea\s+to\b)",
         re.IGNORECASE,
     ),
     re.compile(
