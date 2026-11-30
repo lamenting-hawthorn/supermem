@@ -87,6 +87,20 @@ def test_gate_closed_under_validity_pin() -> None:
     assert not activation_gate_open("What is my current camera?", valid_at=1000.0)
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Where did I buy my new car?",
+        "How much did my new laptop cost?",
+        "When did I get my new phone?",
+    ],
+)
+def test_gate_closed_for_new_noun_object_descriptions(query: str) -> None:
+    # "new car/phone/laptop" as object descriptions must not trigger heat —
+    # the noisy (new|latest)-noun allowlist pattern was removed for this.
+    assert not activation_gate_open(query)
+
+
 def test_gate_open_under_as_of_clock_pin() -> None:
     # as_of pins the frame clock (benchmark harnesses set it on every search);
     # freshness anchoring inside the frame keeps ordering coherent.
@@ -350,7 +364,6 @@ async def test_confidence_metadata_unaffected_by_heat(
 
 @pytest.mark.asyncio
 async def test_migration_columns_exist(db: DatabaseManager) -> None:
-    rows = await db.get_observations([])
     oid = await db.write_observation("migration column check")
     record = (await db.get_observations([oid]))[0]
     assert "access_count" in record

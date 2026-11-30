@@ -86,11 +86,6 @@ _ALLOW_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\bstill\s+(?:use|using|have|like|love|prefer|work|live)\b", re.IGNORECASE
     ),
-    re.compile(
-        r"\b(?:new|latest)\s+(?:job|phone|car|laptop|camera|"
-        r"apartment|address|hobby|project|favorite)\b",
-        re.IGNORECASE,
-    ),
 )
 
 
