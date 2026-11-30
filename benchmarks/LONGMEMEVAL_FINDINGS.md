@@ -165,7 +165,7 @@ stages of the pipeline and must not be conflated:
 - **End-to-End QA (Retrieval + Reader LLM + LLM Judge — NOT directly comparable to R@K)**:
   - **OMEGA (SQLite + FTS5 + sqlite-vec + BGE-small + GPT-4.1 reader)**: 95.4% (466/500)
   - **Mem0 (LLM fact extraction + GPT-4o reader, top-200)**: 94.4–94.8% (note: Mem0's own benchmark reports 88.0% multi-session, 93.6% knowledge-update at top-200)
-  - **Supermem (`top_k=5`, `deepseek-v4.1-flash` reader, `glm-5.3-flash` judge)**: **82.80% (414/500)** (see below)
+  - **Supermem (`top_k=10`, `deepseek-v4.1-flash` reader, `glm-5.3-flash` judge)**: **85.60% (428/500)** (`top_k=5`: **82.80% (414/500)**) (see below)
 
 ---
 
@@ -203,3 +203,30 @@ Single-session recall, knowledge updates, preferences, and abstention are alread
 2. **`temporal-reasoning` (78.74% QA vs 95.80% R@10)** — a 17.1pp reader/top-k gap.
 
 Next experiment: `top_k=10` (with Flash first to isolate `top_k`, then a frontier reader such as `deepseek-v4-pro`) over the same 500-case benchmark.
+
+---
+
+## Official 500-Case LongMemEval-S End-to-End QA Results — `top_k=10` (commit `4fb438e`)
+
+Evaluated on the full 500-question `longmemeval_s_cleaned.json` with the exact same stack and models (`deepseek-v4.1-flash` reader + `glm-5.3-flash` judge, `$0` LLM ingest cost), changing only `top_k=5 → 10` (Colab T4 GPU):
+
+| Question Type | N | `top_k=5` E2E QA | `top_k=10` E2E QA | Δ | Ret R@10 |
+|---|---:|---:|---:|---:|---:|
+| `single-session-assistant` | 56 | 98.21% | **100.00%** (56/56) | +1.79pp | 100.00% |
+| `abstention` (`_abs`) | 30 | 93.33% | **96.67%** (29/30) | +3.34pp | 93.06% |
+| `single-session-preference` | 30 | 83.33% | **93.33%** (28/30) | **+10.00pp** | 93.33% |
+| `single-session-user` | 64 | 90.62% | **92.19%** (59/64) | +1.57pp | 98.44% |
+| `knowledge-update` | 72 | **94.44%** | 91.67% (66/72) | −2.77pp | 100.00% |
+| `temporal-reasoning` | 127 | 78.74% | **79.53%** (101/127) | +0.79pp | 95.80% |
+| `multi-session` | 121 | 66.12% | **73.55%** (89/121) | **+7.43pp** | 99.38% |
+| **OVERALL** | **500** | **82.80% (414/500)** | **85.60% (428/500)** | **+2.80pp** | **97.77%** |
+
+- **Answerable QA Acc (n=470)**: **84.89%** (`top_k=5`: 82.13%)
+- **Abstention QA Acc (n=30)**: **96.67%** (`top_k=5`: 93.33%)
+- **Context Tokens / Question**: mean **27,878** API prompt tokens (median **28,515**) at `top_k=10`
+
+### Root-Cause Failure Audit (All 72 Errors at `top_k=10`)
+
+- **63 / 72 (87.5%)** already had **100% of gold evidence sessions** inside the `top_k=10` prompt (`r10=1.00`); **6 / 72 (8.3%)** had partial evidence; only **3 / 72 (4.2%)** were true retrieval misses.
+- **50 / 58 (86.2%)** of `multi-session` + `temporal-reasoning` errors were **false abstentions** (`"I don't have enough information in memory to answer that."`), triggered by the verifier prompt forbidding derived counts/dates/ordering and flagging superordinate nouns (e.g. `"plants"`, `"clothing"`, `"museums"`) via `missing_focal_terms`.
+- Verifier prompt + `max_tokens=4096` fix applied in `supermem/retrieval/verifier.py` (pending re-run once OpenCode Go balance is topped up).

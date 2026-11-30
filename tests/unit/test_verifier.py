@@ -307,3 +307,23 @@ def test_parse_verification_response_edge_cases_and_evidence_allowlist() -> None
     r_list = parse_verification_response("[1, 2, 3]")
     assert r_list.answerable is False
     assert r_list.evidence_ids == ()
+
+
+def test_synthesis_prompt_and_default_max_tokens() -> None:
+    msgs = build_verification_messages(
+        "How many plants did I acquire?",
+        [{"id": 1, "content": "Bought a peace lily."}],
+        confidence={"low_confidence": False, "missing_focal_terms": ["plants"]},
+    )
+    system_prompt = msgs[0]["content"]
+    user_prompt = msgs[1]["content"]
+    assert "synthesize across multiple excerpts" in system_prompt
+    assert "NOT guaranteed to be sorted chronologically" in system_prompt
+    assert (
+        "computing the days/weeks/months between them is required synthesis"
+        in system_prompt
+    )
+    assert "superordinate categories or synonyms" in user_prompt
+
+    verifier = OpenAICompatibleVerifier(api_key="test")
+    assert verifier._max_tokens == 4096

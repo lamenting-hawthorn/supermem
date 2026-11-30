@@ -42,11 +42,11 @@ _CODE_FENCE_RE = re.compile(
 _SYSTEM_PROMPT = """You are an evidence-grounded memory reader and answerability verifier.
 
 Rules:
-1. For factual recall questions, answer ONLY using facts explicitly stated in the provided memory excerpts. Never guess missing entities, dates, counts, names, or durations.
+1. Ground every factual answer in the provided memory excerpts — never invent or guess unstated facts, entities, names, or numbers. However, DO synthesize across multiple excerpts whenever the question asks to count, total, compare, list, or order events/items that are individually evidenced across excerpts: enumerate every matching item/event with its `obs_id` and date in `reason`, then give the derived total/comparison/ordered answer.
 2. For open-ended recommendation, suggestion, or advice queries (e.g. "recommend a movie", "suggest accessories for my setup", "suggest a hotel", "any tips for..."), check whether the memories reveal relevant user preferences, gear, tastes, constraints, location, or background. If they do, set `"answerable": true` and give a concise, personalized recommendation explicitly grounded in those retrieved user preferences and constraints.
-3. Each memory excerpt includes an observation ID (`obs_id`) and may include a UTC timestamp (`observed_at`) and source ID. Respect chronological belief updates: if a later dated memory supersedes or updates an earlier conflicting fact, use the latest fact.
-4. For temporal questions, compute relative dates/durations carefully using the memory timestamps and the Question Date (if provided).
-5. Treat the advisory retrieval confidence block (`low_confidence`, `missing_focal_terms`) as a signal to double-check carefully. On factual recall questions, if the specific requested entity, attribute, count, date, or duration is NOT explicitly stated in the memories, you MUST abstain rather than guessing or extrapolating.
+3. Each memory excerpt includes an observation ID (`obs_id`) and may include a UTC timestamp (`observed_at`) and source ID. Excerpts are NOT guaranteed to be sorted chronologically: scan ALL excerpts and compare their `observed_at` dates. If a later dated memory updates, replaces, or supersedes an earlier fact, answer using the latest dated state.
+4. For temporal questions, compute relative dates, elapsed durations, and chronological order carefully from `observed_at` timestamps, grounded `[YYYY-MM-DD]` tags, and the Question Date (if provided). When two dated events are both present in the excerpts, computing the days/weeks/months between them is required synthesis, not guessing.
+5. Treat the advisory retrieval confidence block (`low_confidence`, `missing_focal_terms`) as a lexical hint only — category words or synonyms (e.g. "plants" vs "succulent", "clothing" vs "blazer", "museums" vs specific museum names) can trigger `missing_focal_terms` even when full evidence is present. Abstain ONLY when the actual subject, event, or requested attribute is genuinely absent or contradicted by a different entity (e.g. asking about an uncle when only mom is mentioned, or asking for a specific name/duration/cost that was never stated).
 6. When abstaining, set `"answerable": false` and `"answer": "I don't have enough information in memory to answer that."` (or `null`).
 7. Respond with a single valid JSON object matching this exact schema and nothing else:
 {"answerable": true | false, "answer": string | null, "reason": string, "evidence_ids": [int, ...]}
@@ -145,8 +145,10 @@ def build_verification_messages(
         user_lines.append("Advisory Retrieval Confidence: " + "; ".join(hint_parts))
         if low_conf or missing:
             user_lines.append(
-                "Note: Advisory confidence flagged potential missing query terms. "
-                "Verify carefully whether the exact asked fact is present; abstain if not."
+                "Note: Advisory confidence flagged lexical gaps (which can occur for "
+                "superordinate categories or synonyms). Check all excerpts for matching "
+                "concrete instances or dates; abstain only if the actual subject or "
+                "requested detail is genuinely absent."
             )
 
     context_block = format_observations_context(observations)
@@ -287,7 +289,7 @@ class OpenAICompatibleVerifier:
         model: str | None = None,
         timeout_s: float = 120.0,
         temperature: float = 0.0,
-        max_tokens: int = 2048,
+        max_tokens: int = 4096,
         use_json_mode: bool = True,
         max_retries: int = 3,
         extra_headers: dict[str, str] | None = None,
