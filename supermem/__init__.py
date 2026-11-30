@@ -2,6 +2,7 @@
 
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
+from typing import TYPE_CHECKING
 
 try:
     # Single source of truth: root pyproject.toml, read through the installed
@@ -10,3 +11,19 @@ try:
     __version__ = _package_version("supermem")
 except PackageNotFoundError:
     __version__ = "0.0+uninstalled"
+
+if TYPE_CHECKING:
+    from supermem.memory import Memory
+
+__all__ = ["Memory"]
+
+
+def __getattr__(name: str):
+    # Lazy facade export: importing supermem (or any submodule) must not
+    # eagerly pull the whole storage/retrieval stack — import-time env flags
+    # would freeze before callers can configure them.
+    if name == "Memory":
+        from supermem.memory import Memory
+
+        return Memory
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

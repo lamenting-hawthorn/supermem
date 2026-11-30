@@ -372,12 +372,17 @@ async def open_memory_stores(
     db_path: Path | None = None,
     *,
     fact_extractor: FactExtractor | None = None,
+    vector_enabled: bool | None = None,
 ) -> MemoryStores:
     """Open the canonical store stack with consistent degradation policy.
 
     Database failure is critical and propagates. The entity graph shares the
     database lifecycle; vector failure is logged and degrades to None so a
-    partial backend never prevents the memory system from serving.
+    partial backend never prevents the memory system from serving. When
+    ``db_path`` is explicit, the vector store derives beside it
+    (``<stem>.vectors.db``) so isolated databases never share vector state;
+    the default path (``db_path=None``) keeps the configured global vectors
+    location used by the MCP/Worker servers.
     """
     db = DatabaseManager(db_path)
     await db.init()
@@ -385,7 +390,10 @@ async def open_memory_stores(
     graph = SqliteGraphStore(db)
     graph.init()
 
-    vector = create_vector_manager()
+    vectors_path = (
+        db_path.parent / f"{db_path.stem}.vectors.db" if db_path is not None else None
+    )
+    vector = create_vector_manager(db_path=vectors_path, enabled=vector_enabled)
     try:
         vector.init()
     except Exception as exc:

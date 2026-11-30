@@ -2114,13 +2114,19 @@ class DatabaseManager:
             try:
                 await conn.execute("BEGIN")
                 async with conn.execute(
-                    "SELECT session_id FROM observations WHERE id = ?", (obs_id,)
+                    "SELECT session_id, status FROM observations WHERE id = ?",
+                    (obs_id,),
                 ) as cur:
                     row = await cur.fetchone()
                 if not row:
                     await conn.rollback()
                     return False
-                session_id = row[0]
+                session_id, status = row[0], row[1]
+                if status == "retracted":
+                    # Idempotency signal: nothing changed, and crucially no
+                    # duplicate retraction_audit row is written.
+                    await conn.rollback()
+                    return False
                 await conn.execute(
                     "UPDATE observations SET status = 'retracted' WHERE id = ?",
                     (obs_id,),

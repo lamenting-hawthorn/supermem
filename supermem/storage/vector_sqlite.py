@@ -89,15 +89,19 @@ class SqliteVecManager:
         db_path: Path | None = None,
         *,
         embedder: tuple[dict[str, Any], Any] | None = None,
+        enabled: bool | None = None,
     ):
         self._path = (
             Path(db_path) if db_path is not None else _default_vectors_db_path()
         )
+        # Construction-time resolution: explicit param wins, otherwise the
+        # module-global flag (which tests patch per-module before construction).
+        self._enabled = enabled if enabled is not None else SUPERMEM_VECTOR
         if embedder is not None:
             identity, fn = embedder
             self._active_identity: dict[str, Any] | None = dict(identity)
             self._embed_fn: Callable[[Any], list[list[float]]] | None = fn
-        elif SUPERMEM_VECTOR:
+        elif self._enabled:
             self._active_identity, self._embed_fn = get_embedder() or (None, None)
         else:
             # Tier disabled: skip embedder resolution entirely so construction
@@ -168,7 +172,7 @@ class SqliteVecManager:
                 ),
             )
             if (
-                SUPERMEM_VECTOR
+                self._enabled
                 and self._stored_identity is not None
                 and not identity_matches(self._stored_identity, self.active_identity)
             ):
@@ -183,10 +187,7 @@ class SqliteVecManager:
 
     @property
     def available(self) -> bool:
-        # Module-global lookup so tests can patch the flag per-module.
-        return bool(
-            SUPERMEM_VECTOR and self._initialized and self._embed_fn is not None
-        )
+        return bool(self._enabled and self._initialized and self._embed_fn is not None)
 
     @property
     def active_identity(self) -> dict[str, Any]:

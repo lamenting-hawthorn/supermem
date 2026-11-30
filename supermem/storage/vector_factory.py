@@ -111,14 +111,21 @@ class UnavailableVectorManager:
 # ── Factory ──────────────────────────────────────────────────────────────────
 
 
-def create_vector_manager(backend: str | None = None) -> Any:
+def create_vector_manager(
+    backend: str | None = None,
+    *,
+    db_path: Any = None,
+    enabled: bool | None = None,
+) -> Any:
     """Construct the configured/selected vector manager.
 
     backend "" or None reads SUPERMEM_VECTOR_BACKEND: auto-selection prefers
     the sqlite backend (sqlite-vec importable), falls back to legacy chroma,
     and finally returns an always-unavailable manager. Explicit "sqlite" /
     "chroma" construct that backend directly (each degrades gracefully on its
-    own); "none" forces the unavailable placeholder.
+    own); "none" forces the unavailable placeholder. ``db_path`` and
+    ``enabled`` apply to the sqlite backend only — composition roots pass a
+    per-database vectors path so isolated databases never share vector state.
     """
     selected = vector_backend_from_env() if backend is None else backend.strip().lower()
     if selected == "none":
@@ -128,7 +135,7 @@ def create_vector_manager(backend: str | None = None) -> Any:
         if _import_sqlite_vec() is not None:
             from supermem.storage.vector_sqlite import SqliteVecManager
 
-            return SqliteVecManager()
+            return SqliteVecManager(db_path=db_path, enabled=enabled)
         if selected == "sqlite":
             return UnavailableVectorManager(reason="sqlite-vec not installed")
         log.info("vector_backend_fallback", from_="sqlite", to="chroma")
