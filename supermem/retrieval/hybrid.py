@@ -24,12 +24,19 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from supermem.config import (
     SUPERMEM_MAX_RETRIEVAL_TIER,
+    activation_half_life_days_from_env,
+    activation_heat_enabled_from_env,
+    activation_heat_weight_from_env,
     fusion_mode_from_env,
     preference_boost_enabled_from_env,
 )
 from supermem.core.retriever import RetrievalResult
 from supermem.core.vector_store import VectorStore
 from supermem.logging import get_logger
+from supermem.retrieval.activation import (
+    activation_gate_open,
+    activation_heat_scores,
+)
 from supermem.retrieval.confidence import (
     SCORE_INTERP_CONFIDENCE_MIDPOINT,
     confidence_metadata,
@@ -243,10 +250,16 @@ class HybridRetriever:
         max_sensitivity: str | None = None,
         fusion: str | None = None,
         enable_time_channel: bool = True,
+        enable_activation: bool | None = None,
     ) -> RetrievalResult:
         """Search tiers 1–3 with explicit channel selection and fusion."""
         resolved_fusion = self._validate_search_inputs(
             search_mode, fusion, max_sensitivity
+        )
+        activation_on = (
+            activation_heat_enabled_from_env()
+            if enable_activation is None
+            else enable_activation
         )
 
         tier_limit = min(tier_limit, SUPERMEM_MAX_RETRIEVAL_TIER)
@@ -305,6 +318,15 @@ class HybridRetriever:
             time_scored,
         )
         fused_ids = await self._active_ids(fused_ids, **lifecycle)
+        activation_applied = False
+        if (
+            activation_on
+            and fused_ids
+            and activation_gate_open(query, as_of=as_of, valid_at=valid_at)
+        ):
+            fused_ids, activation_applied = await self._apply_activation_heat(
+                fused_ids, fusion_scores, resolved_fusion, leg_limit
+            )
         if pref_query and fused_ids:
             fused_ids = await self._apply_preference_boost(
                 fused_ids, fusion_scores, resolved_fusion, leg_limit
@@ -322,6 +344,8 @@ class HybridRetriever:
         metadata: dict[str, Any] = {}
         if pref_query:
             metadata["preference_query"] = True
+        if activation_applied:
+            metadata["activation_heat"] = True
         if time_window is not None:
             metadata["time_window"] = [time_window[0], time_window[1]]
         fts_channel_active = search_mode in ("hybrid", "fts_only", "fts_vector")
@@ -343,6 +367,11 @@ class HybridRetriever:
                 + int(bool(time_scored))
             ),
         )
+        if activation_on and final_ids:
+            try:
+                await self._db.record_access(final_ids)
+            except Exception as exc:
+                log.warning("activation_access_record_failed", error=str(exc))
         return self._build(
             final_ids,
             highest_tier,
@@ -734,6 +763,48 @@ class HybridRetriever:
         return sorted(
             fused_ids,
             key=lambda oid: (-fusion_scores.get(oid, 0.0), order_index[oid]),
+        )
+
+    async def _apply_activation_heat(
+        self,
+        fused_ids: list[int],
+        fusion_scores: dict[int, float],
+        resolved_fusion: str,
+        cap: int,
+    ) -> tuple[list[int], bool]:
+        """Add the bounded ACT-R-style heat term to current-state ordering.
+
+        Same contract as the preference boost: mutates ``fusion_scores`` for
+        ordering only; ``topical_scores`` stays purely topical so advisory
+        confidence gating cannot be inflated by freshness or popularity.
+        Uniformly cold candidate sets produce uniform heat, which leaves the
+        original ordering untouched through the stable tie-break.
+        """
+        candidates = fused_ids[:cap]
+        try:
+            records = await self.get_observations(candidates)
+        except Exception as exc:
+            log.warning("activation_heat_fetch_failed", error=str(exc))
+            return fused_ids, False
+        if not records:
+            return fused_ids, False
+        heat = activation_heat_scores(
+            records,
+            now=time.time(),
+            half_life_days=activation_half_life_days_from_env(),
+        )
+        weight = activation_heat_weight_from_env()
+        scale = weight if resolved_fusion == "score_interp" else weight / (RRF_K + 1)
+        for oid, value in heat.items():
+            if value > 0.0:
+                fusion_scores[oid] = fusion_scores.get(oid, 0.0) + scale * value
+        order_index = {oid: idx for idx, oid in enumerate(fused_ids)}
+        return (
+            sorted(
+                fused_ids,
+                key=lambda oid: (-fusion_scores.get(oid, 0.0), order_index[oid]),
+            ),
+            True,
         )
 
     async def _rerank_fused(

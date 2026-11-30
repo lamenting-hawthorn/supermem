@@ -326,6 +326,33 @@ def preference_boost_enabled_from_env() -> bool:
     return _bool_env("SUPERMEM_PREFERENCE_BOOST", True)
 
 
+# Opt-in intent-gated ACT-R-style activation heat (OFF by default). When on,
+# retrieval surfaces touch access metadata and current-state queries receive a
+# bounded freshness/frequency ordering boost; aggregation, temporal-window,
+# and historical intents are denylisted so heat never reorders their evidence.
+SUPERMEM_ACTIVATION_HEAT: bool = _bool_env("SUPERMEM_ACTIVATION_HEAT", False)
+
+
+def activation_heat_enabled_from_env() -> bool:
+    return _bool_env("SUPERMEM_ACTIVATION_HEAT", False)
+
+
+def activation_heat_weight_from_env() -> float:
+    try:
+        return max(
+            0.0, min(0.5, float(os.getenv("SUPERMEM_ACTIVATION_WEIGHT", "0.08")))
+        )
+    except ValueError:
+        return 0.08
+
+
+def activation_half_life_days_from_env() -> float:
+    try:
+        return max(1.0, float(os.getenv("SUPERMEM_ACTIVATION_HALF_LIFE_DAYS", "30")))
+    except ValueError:
+        return 30.0
+
+
 # Opt-in LLM answerability verifier (OFF by default). Keeps HybridRetriever.search()
 # pure retrieval with zero LLM latency; callers invoke verify_retrieval() explicitly.
 SUPERMEM_ANSWER_VERIFIER: bool = _bool_env("SUPERMEM_ANSWER_VERIFIER", False)

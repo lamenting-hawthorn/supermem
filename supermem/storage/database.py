@@ -92,7 +92,9 @@ CREATE TABLE IF NOT EXISTS observations (
     expires_at      REAL,
     slot_key        TEXT,
     replaces_obs_id INTEGER REFERENCES observations(id) ON DELETE SET NULL,
-    superseded_by   INTEGER REFERENCES observations(id) ON DELETE SET NULL
+    superseded_by   INTEGER REFERENCES observations(id) ON DELETE SET NULL,
+    access_count    INTEGER NOT NULL DEFAULT 0,
+    last_accessed_at REAL
 );
 
 CREATE TABLE IF NOT EXISTS summaries (
@@ -212,6 +214,8 @@ class DatabaseManager:
                         "replaces_obs_id": "ALTER TABLE observations ADD COLUMN replaces_obs_id INTEGER REFERENCES observations(id) ON DELETE SET NULL",
                         "superseded_by": "ALTER TABLE observations ADD COLUMN superseded_by INTEGER REFERENCES observations(id) ON DELETE SET NULL",
                         "normalized_content_hash": "ALTER TABLE observations ADD COLUMN normalized_content_hash TEXT",
+                        "access_count": "ALTER TABLE observations ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0",
+                        "last_accessed_at": "ALTER TABLE observations ADD COLUMN last_accessed_at REAL",
                     }
                     async with conn.execute("PRAGMA table_info(observations)") as cur:
                         existing_columns = {row[1] for row in await cur.fetchall()}
@@ -1534,6 +1538,28 @@ class DatabaseManager:
             return [dict(row) for row in rows]
         except Exception as exc:
             raise StorageError(f"get_observations failed: {exc}") from exc
+
+    async def record_access(self, ids: list[int]) -> None:
+        """Batch-increment access_count and stamp last_accessed_at for surfaced rows.
+
+        One serialized UPDATE for the whole result set; used only when the
+        opt-in activation-heat feature is enabled so frequency-of-use signal
+        accrues without touching the default read path.
+        """
+        if not ids:
+            return
+        conn = await self._ensure_init()
+        placeholders = ",".join("?" * len(ids))
+        async with self._write_lock:
+            try:
+                await conn.execute(
+                    "UPDATE observations SET access_count = access_count + 1, "
+                    f"last_accessed_at = ? WHERE id IN ({placeholders})",
+                    (time.time(), *ids),
+                )
+                await conn.commit()
+            except Exception as exc:
+                raise StorageError(f"record_access failed: {exc}") from exc
 
     async def get_timeline(self, obs_id: int, window: int = 5) -> list[dict]:
         """Return the N observations before and after obs_id, chronologically."""
