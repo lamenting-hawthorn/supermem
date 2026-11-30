@@ -165,4 +165,41 @@ stages of the pipeline and must not be conflated:
 - **End-to-End QA (Retrieval + Reader LLM + LLM Judge — NOT directly comparable to R@K)**:
   - **OMEGA (SQLite + FTS5 + sqlite-vec + BGE-small + GPT-4.1 reader)**: 95.4% (466/500)
   - **Mem0 (LLM fact extraction + GPT-4o reader, top-200)**: 94.4–94.8% (note: Mem0's own benchmark reports 88.0% multi-session, 93.6% knowledge-update at top-200)
-  - Next validation milestone: pair Supermem's 98.3% R@5 / 99.4% R@10 retriever with a reader + blinded judge (e.g. via `mem0ai/memory-benchmarks` adapter) to measure end-to-end QA accuracy directly against OMEGA and Mem0.
+  - **Supermem (`top_k=5`, `deepseek-v4.1-flash` reader, `glm-5.3-flash` judge)**: **82.80% (414/500)** (see below)
+
+---
+
+## Official 500-Case LongMemEval-S End-to-End QA Results (commit `b9243a5`)
+
+Evaluated on the full official `xiaowu0162/longmemeval-cleaned` (`longmemeval_s_cleaned.json`)
+dataset — **500 questions** (470 answerable + 30 `_abs` abstention) — via
+`benchmarks/longmemeval_e2e.py` on Colab T4 GPU (39.4 min):
+
+- **Retriever**: 1 SQLite (FTS5 + `sqlite-vec` + recursive CTE), `BAAI/bge-small-en-v1.5` (33M), `score_interp`, `SUPERMEM_VECTOR_MAX_DISTANCE=0.55`, `SUPERMEM_RESOLVE_RELATIVE_DATES=true`, `SUPERMEM_PREFERENCE_BOOST=true`, `top_k=5`, **$0 LLM ingest cost**
+- **Reader / Answerer**: `deepseek-v4.1-flash` (OpenCode Go)
+- **Judge**: `glm-5.3-flash` (OpenCode Go)
+
+### Breakdown by Question Type
+
+| Question Type | N | E2E QA Acc | Ret R@5 | Ret R@10 |
+|---|---:|---:|---:|---:|
+| `single-session-assistant` | 56 | **98.21%** | 100.00% | 100.00% |
+| `knowledge-update` | 72 | **94.44%** | 100.00% | 100.00% |
+| `abstention` (`_abs`) | 30 | **93.33%** (28/30) | 88.89% | 93.06% |
+| `single-session-user` | 64 | **90.62%** | 96.88% | 98.44% |
+| `single-session-preference` | 30 | **83.33%** (25/30) | 86.67% | 93.33% |
+| `temporal-reasoning` | 127 | **78.74%** | 90.09% | 95.80% |
+| `multi-session` | 121 | **66.12%** | 93.00% | 99.38% |
+| **OVERALL** | **500** | **82.80% (414/500)** | **93.92%** | **97.77%** |
+
+- **Answerable QA Acc (n=470)**: **82.13%**
+- **Abstention QA Acc (n=30)**: **93.33%** *(up from 0% before `AnswerabilityVerifier`)*
+- **Context Tokens / Question**: mean **15,081** API prompt tokens (median **15,350**) at `top_k=5`
+
+### Diagnosis
+
+Single-session recall, knowledge updates, preferences, and abstention are already strong with a fast Flash reader (`83.33%–98.21%`). Nearly the entire gap to 94–95% frontier E2E QA lies in two categories:
+1. **`multi-session` (66.12% QA vs 99.38% R@10)** — a 33.3pp reader/top-k gap caused by `top_k=5` truncating multi-session evidence (`All-Gold@5=89.1%` vs `All-Gold@10=97.0%`) and Flash-tier multi-hop synthesis.
+2. **`temporal-reasoning` (78.74% QA vs 95.80% R@10)** — a 17.1pp reader/top-k gap.
+
+Next experiment: `top_k=10` (with Flash first to isolate `top_k`, then a frontier reader such as `deepseek-v4-pro`) over the same 500-case benchmark.
