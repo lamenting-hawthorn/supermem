@@ -27,7 +27,7 @@ async def test_vector_store_derives_beside_main_db(tmp_path: Path) -> None:
     mem = await Memory.open(tmp_path / "brain.db", vector=False)
     vector = mem._stores.vector
     assert vector is not None
-    assert vector._path == tmp_path / "brain.vectors.db"
+    assert vector._path == tmp_path / "brain.db.vectors.db"
     await mem.close()
 
 
@@ -153,3 +153,127 @@ def test_from_supermem_import_memory_works() -> None:
     from supermem import Memory as ImportedMemory
 
     assert ImportedMemory is Memory
+
+
+@pytest.mark.asyncio
+async def test_same_stem_different_extension_databases_isolated(tmp_path: Path) -> None:
+    """brain.db / brain.sqlite / brain in one directory must not share vectors."""
+    mem_db = await Memory.open(tmp_path / "brain.db", vector=False)
+    mem_sqlite = await Memory.open(tmp_path / "brain.sqlite", vector=False)
+    mem_extless = await Memory.open(tmp_path / "brain", vector=False)
+    paths = {
+        mem_db._stores.vector._path,
+        mem_sqlite._stores.vector._path,
+        mem_extless._stores.vector._path,
+    }
+    assert len(paths) == 3
+    await mem_db.close()
+    await mem_sqlite.close()
+    await mem_extless.close()
+
+
+@pytest.mark.asyncio
+async def test_memory_colon_memory_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=":memory:"):
+        await Memory.open(":memory:")
+    assert not (tmp_path / ":memory:.vectors.db").exists()
+
+
+@pytest.mark.asyncio
+async def test_relative_and_symlink_spellings_converge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Relative and symlink spellings of one database share one vector sidecar."""
+    real = tmp_path / "real.db"
+    link = tmp_path / "link.db"
+    monkeypatch.chdir(tmp_path)
+    mem_rel = await Memory.open(Path("real.db"), vector=False)
+    rel_vector = mem_rel._stores.vector._path
+    assert rel_vector.is_absolute()
+    await mem_rel.close()
+
+    mem_real = await Memory.open(real, vector=False)
+    real_vector = mem_real._stores.vector._path
+    await mem_real.close()
+    assert rel_vector == real_vector
+
+    link.symlink_to(real.name)
+    mem_link = await Memory.open(link, vector=False)
+    link_vector = mem_link._stores.vector._path
+    await mem_link.close()
+    assert link_vector == real_vector
+
+
+class _FakeEmbedder:
+    """Deterministic token-bag embedder — no network, no model download."""
+
+    def __init__(self, dim: int = 4) -> None:
+        self.dim = dim
+
+    def __call__(self, input):  # noqa: A002
+        vocab = {
+            "camera": [1.0, 0.0, 0.0, 0.0],
+            "sony": [0.0, 1.0, 0.0, 0.0],
+            "lens": [0.0, 0.0, 1.0, 0.0],
+        }
+        out = []
+        for doc in input:
+            acc = [0.0] * self.dim
+            for tok in str(doc).lower().split():
+                vec = vocab.get(tok)
+                if vec:
+                    for j in range(min(self.dim, len(vec))):
+                        acc[j] += vec[j]
+            out.append(acc)
+        return out
+
+
+@pytest.mark.asyncio
+async def test_remember_writes_searchable_vector_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: upsert used source_uri=NULL against a NOT NULL schema, so
+    SDK-written observations silently never produced vector rows."""
+    import supermem.storage.vector_sqlite as vector_sqlite_mod
+
+    monkeypatch.setattr(
+        vector_sqlite_mod,
+        "get_embedder",
+        lambda *a, **k: ({"provider": "fake", "model": "fake"}, _FakeEmbedder()),
+    )
+    mem = await Memory.open(tmp_path / "brain.db", vector=True)
+    vector = mem._stores.vector
+    assert vector is not None and vector.available
+
+    receipt = await mem.remember("I use the Sony camera body")
+    assert await vector.has_any_vectors()
+
+    hits = await vector.search("sony camera", limit=5)
+    hit_ids = [obs_id for obs_id, _score in hits]
+    assert receipt["obs_id"] in hit_ids
+    await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_cross_database_vector_contamination_impossible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Content remembered in one database never surfaces in another's vectors."""
+    import supermem.storage.vector_sqlite as vector_sqlite_mod
+
+    monkeypatch.setattr(
+        vector_sqlite_mod,
+        "get_embedder",
+        lambda *a, **k: ({"provider": "fake", "model": "fake"}, _FakeEmbedder()),
+    )
+    mem_a = await Memory.open(tmp_path / "a" / "brain.db", vector=True)
+    mem_b = await Memory.open(tmp_path / "b" / "brain.db", vector=True)
+
+    await mem_a.remember("alpha facts about the sony camera")
+    assert await mem_a._stores.vector.has_any_vectors()
+    assert not await mem_b._stores.vector.has_any_vectors()
+
+    hits_b = await mem_b._stores.vector.search("sony camera", limit=5)
+    assert hits_b == []
+    await mem_a.close()
+    await mem_b.close()

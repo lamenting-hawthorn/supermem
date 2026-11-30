@@ -38,15 +38,28 @@ class Memory:
     async def open(cls, db_path: str | Path, *, vector: bool = True) -> "Memory":
         """Open (or create) a memory database with the canonical store stack.
 
-        The vector store derives beside ``db_path`` (``<stem>.vectors.db``),
-        so independent memory databases never share vector state. ``vector``
+        The vector store derives beside ``db_path``
+        (``<full-name>.vectors.db``, e.g. ``brain.db.vectors.db``),
+        so independent memory databases never share vector state. Paths are
+        canonicalized at open, so relative spellings survive later chdir()
+        and symlink aliases converge on one vector sidecar. ``vector``
         defaults to True because hybrid semantic recall is the core product
         surface; the first open with a local embedder may download the
         embedding model once. Vector initialisation degrades gracefully to
         FTS+graph when no embedding provider is available — opening never
         fails because an embedder is missing.
+
+        ``":memory:"`` is rejected explicitly: the sqlite-vec backend opens
+        per-operation connections, so an in-memory vector store cannot
+        persist across operations — use a temporary file path instead.
         """
-        path = Path(db_path).expanduser()
+        if str(db_path) == ":memory:":
+            raise ValueError(
+                "Memory does not support ':memory:': the sqlite-vec backend "
+                "opens per-operation connections, so in-memory vector state "
+                "cannot persist across operations. Use a temporary file path."
+            )
+        path = Path(db_path).expanduser().resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         stores = await open_memory_stores(path, vector_enabled=vector)
         return cls(stores, path)

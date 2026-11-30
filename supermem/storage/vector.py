@@ -53,8 +53,6 @@ def resolve_embedder(provider: str, model: str) -> tuple[dict[str, Any], Any]:
 
 
 def _import_chroma() -> Any:
-    if not SUPERMEM_VECTOR:
-        return None
     try:
         import chromadb
 
@@ -77,17 +75,20 @@ class ChromaManager:
 
     _COLLECTION = "supermem_memory"
 
-    def __init__(self, db_path: Path | None = None):
+    def __init__(self, db_path: Path | None = None, *, enabled: bool | None = None):
         warnings.warn(
             "The Chroma vector backend is deprecated; use sqlite-vec (default) instead.",
             DeprecationWarning,
             stacklevel=2,
         )
         self._path = db_path or SUPERMEM_CHROMA_PATH
-        self._chroma = _import_chroma()
+        # Construction-time resolution: explicit param wins, otherwise the
+        # module-global flag (which tests patch per-module before construction).
+        self._enabled = enabled if enabled is not None else SUPERMEM_VECTOR
+        self._chroma = _import_chroma() if self._enabled else None
         self._client: Any = None
         self._collection: Any = None
-        if SUPERMEM_VECTOR:
+        if self._enabled:
             self._active_identity, self._embed_fn = resolve_embedder(
                 embedding_provider_from_env(), embedding_model_from_env()
             )

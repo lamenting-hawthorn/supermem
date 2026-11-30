@@ -27,6 +27,7 @@ from supermem.capture.preference_extractor import (
 )
 from supermem.capture.relative_dates import resolve_relative_dates
 from supermem.config import (
+    SUPERMEM_DB_PATH,
     auto_related_edges_enabled_from_env,
     exact_dedup_enabled_from_env,
     fact_extraction_enabled_from_env,
@@ -262,7 +263,9 @@ class MemoryStores:
 
         if self.vector is not None and self.vector.available:
             try:
-                await self.vector.upsert_chunks([content], obs_id=new_id)
+                await self.vector.upsert_chunks(
+                    [content], obs_id=new_id, source_uri=f"obs://{new_id}"
+                )
             except Exception as exc:
                 log.warning(
                     "belief_vector_upsert_failed", obs_id=new_id, error=str(exc)
@@ -368,6 +371,11 @@ class MemoryStores:
         await self.db.close()
 
 
+def _default_db_path() -> Path:
+    """Canonicalized configured default database path for alias detection."""
+    return Path(SUPERMEM_DB_PATH).expanduser().resolve()
+
+
 async def open_memory_stores(
     db_path: Path | None = None,
     *,
@@ -384,23 +392,44 @@ async def open_memory_stores(
     the default path (``db_path=None``) keeps the configured global vectors
     location used by the MCP/Worker servers.
     """
-    db = DatabaseManager(db_path)
+    if db_path is not None and str(db_path) == ":memory:":
+        raise ValueError(
+            "open_memory_stores does not support ':memory:': the sqlite-vec "
+            "backend opens per-operation connections, so an in-memory vector "
+            "store cannot persist across operations. Use a temporary file path."
+        )
+    # Canonicalize once so relative paths survive later chdir() and symlink
+    # aliases of one logical database converge on a single vector sidecar.
+    resolved_db = Path(db_path).expanduser().resolve() if db_path is not None else None
+    db = DatabaseManager(resolved_db)
     await db.init()
 
-    graph = SqliteGraphStore(db)
-    graph.init()
-
-    vectors_path = (
-        db_path.parent / f"{db_path.stem}.vectors.db" if db_path is not None else None
-    )
-    vector = create_vector_manager(db_path=vectors_path, enabled=vector_enabled)
     try:
-        vector.init()
-    except Exception as exc:
-        log.warning("vector_init_failed", error=str(exc))
-        vector = None
+        graph = SqliteGraphStore(db)
+        graph.init()
 
-    retriever = HybridRetriever(db=db, graph=graph, vector=vector)
+        # Collision-free sidecar derivation: the full file name is embedded
+        # (``brain.db`` -> ``brain.db.vectors.db``), mirroring SQLite's own
+        # ``-wal``/``-shm`` sidecar convention, so same-stem databases with
+        # different extensions in one directory never share vector state.
+        # Opening the configured default database explicitly aliases to the
+        # configured global vectors path so SDK and MCP/Worker writes to the
+        # same authoritative database share one rebuildable vector cache.
+        if resolved_db is None or resolved_db == _default_db_path():
+            vectors_path = None
+        else:
+            vectors_path = resolved_db.parent / f"{resolved_db.name}.vectors.db"
+        vector = create_vector_manager(db_path=vectors_path, enabled=vector_enabled)
+        try:
+            vector.init()
+        except Exception as exc:
+            log.warning("vector_init_failed", error=str(exc))
+            vector = None
+
+        retriever = HybridRetriever(db=db, graph=graph, vector=vector)
+    except Exception:
+        await db.close()
+        raise
     return MemoryStores(
         db=db,
         graph=graph,
