@@ -70,6 +70,7 @@ _DENY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:originally|initially|previously|used\s+to)\b", re.IGNORECASE),
     re.compile(r"\bever\s+(?:since|since\b)", re.IGNORECASE),
     re.compile(r"\bhow\s+often\b", re.IGNORECASE),
+    re.compile(r"\b(?:first|last)\b", re.IGNORECASE),
     re.compile(r"\b(?:all|every|each)\s+(?:of\s+)?the\b", re.IGNORECASE),
 )
 
@@ -77,7 +78,7 @@ _DENY_PATTERNS: tuple[re.Pattern[str], ...] = (
 _ALLOW_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:current(?:ly)?|right\s+now|at\s+the\s+moment|these\s+days|"
-        r"nowadays|lately|present(?:ly)?)\b",
+        r"nowadays|lately|at\s+present|presently)\b",
         re.IGNORECASE,
     ),
     re.compile(r"\bmy\s+(?:current|latest|newest)\b", re.IGNORECASE),
@@ -110,9 +111,14 @@ def activation_gate_open(
     valid_at: float | None = None,
 ) -> bool:
     """High-precision gate: heat only for current-state intent, never for
-    aggregation/temporal/historical intent, and never under time-travel
-    filters (``as_of``/``valid_at`` already pin the temporal frame)."""
-    if as_of is not None or valid_at is not None:
+    aggregation/temporal/historical intent.
+
+    ``as_of`` does NOT close the gate: it pins the temporal frame (the
+    benchmark harness sets it to the question's "now" on every search), and
+    heat freshness is anchored to it so ordering stays coherent inside the
+    frame. ``valid_at`` closes it because validity-pinned lifecycle queries
+    are exactly the historical audit shape heat must never touch."""
+    if valid_at is not None:
         return False
     if is_denylisted_intent(query):
         return False

@@ -82,9 +82,15 @@ def test_gate_defaults_closed_without_explicit_marker(query: str) -> None:
 # ── Gate: time-travel filters force-close regardless of intent ───────────────
 
 
-def test_gate_closed_under_time_travel() -> None:
-    assert not activation_gate_open("What is my current camera?", as_of=1000.0)
+def test_gate_closed_under_validity_pin() -> None:
+    # valid_at pins a historical validity audit frame: heat stays off.
     assert not activation_gate_open("What is my current camera?", valid_at=1000.0)
+
+
+def test_gate_open_under_as_of_clock_pin() -> None:
+    # as_of pins the frame clock (benchmark harnesses set it on every search);
+    # freshness anchoring inside the frame keeps ordering coherent.
+    assert activation_gate_open("What is my current camera?", as_of=1000.0)
 
 
 # ── Heat math ────────────────────────────────────────────────────────────────
@@ -312,14 +318,14 @@ async def test_frequency_signal_accumulates_and_heats(
 
 
 @pytest.mark.asyncio
-async def test_time_travel_query_not_heated(
+async def test_validity_pinned_query_not_heated(
     db: DatabaseManager, retriever: HybridRetriever
 ) -> None:
     await _seed_camera_beliefs(db)
     result = await retriever.search(
         "What is my current camera?",
         tier_limit=1,
-        as_of=time.time() - 86400 * 30,
+        valid_at=time.time() - 86400 * 30,
         enable_activation=True,
     )
     assert "activation_heat" not in result.metadata

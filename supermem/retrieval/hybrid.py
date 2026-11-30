@@ -325,7 +325,11 @@ class HybridRetriever:
             and activation_gate_open(query, as_of=as_of, valid_at=valid_at)
         ):
             fused_ids, activation_applied = await self._apply_activation_heat(
-                fused_ids, fusion_scores, resolved_fusion, leg_limit
+                fused_ids,
+                fusion_scores,
+                resolved_fusion,
+                leg_limit,
+                now=as_of,
             )
         if pref_query and fused_ids:
             fused_ids = await self._apply_preference_boost(
@@ -771,6 +775,8 @@ class HybridRetriever:
         fusion_scores: dict[int, float],
         resolved_fusion: str,
         cap: int,
+        *,
+        now: float | None = None,
     ) -> tuple[list[int], bool]:
         """Add the bounded ACT-R-style heat term to current-state ordering.
 
@@ -790,7 +796,7 @@ class HybridRetriever:
             return fused_ids, False
         heat = activation_heat_scores(
             records,
-            now=time.time(),
+            now=now if now is not None else time.time(),
             half_life_days=activation_half_life_days_from_env(),
         )
         weight = activation_heat_weight_from_env()
