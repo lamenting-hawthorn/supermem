@@ -50,6 +50,15 @@ def _shutdown_all() -> None:
 atexit.register(_shutdown_all)
 
 
+def _stop_dropped_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Finalizer body: stop a dropped instance's loop without holding self."""
+    if not loop.is_closed():
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except RuntimeError:
+            pass
+
+
 class SyncMemory:
     """Blocking wrapper over the async memory engine — same five methods."""
 
@@ -65,22 +74,35 @@ class SyncMemory:
         self._closed = False
         with _instances_lock:
             _instances.add(self)
+        # Dropping an instance without close() must not leak the hosted loop
+        # thread in long-lived applications. The finalizer captures only the
+        # loop — never self — so GC is unimpeded. Explicit close() remains the
+        # correct lifecycle: it closes the database cleanly, whose ordering
+        # the finalizer cannot guarantee.
+        weakref.finalize(self, _stop_dropped_loop, self._loop)
 
     @classmethod
     def open(cls, db_path: str | Path, *, vector: bool = True) -> "SyncMemory":
         """Open (or create) a memory database. See :meth:`Memory.open`."""
         inst = cls()
         try:
-            inst._mem = inst._submit(Memory.open(db_path, vector=vector))
+            inst._mem = inst._submit(lambda: Memory.open(db_path, vector=vector))
         except Exception:
             inst._stop_loop()
             raise
         return inst
 
-    def _submit(self, coro: Any) -> Any:
-        """Run a coroutine on the hosted loop and block for its result."""
+    def _submit(self, coro_or_factory: Any) -> Any:
+        """Run a coroutine on the hosted loop and block for its result.
+
+        Accepts a zero-argument factory as well as a coroutine: methods pass
+        factories so the closed check happens BEFORE the coroutine is
+        constructed — constructing one that is then never awaited leaks
+        ``RuntimeWarning`` noise on close-then-use.
+        """
         if self._closed:
             raise RuntimeError("SyncMemory is closed")
+        coro = coro_or_factory() if callable(coro_or_factory) else coro_or_factory
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return future.result()
 
@@ -105,7 +127,7 @@ class SyncMemory:
         thin driver over the async surface, never a parallel API.
         """
         return self._submit(
-            self._mem.remember(  # type: ignore[union-attr]
+            lambda: self._mem.remember(  # type: ignore[union-attr]
                 content,
                 slot_key=slot_key,
                 observed_at=observed_at,
@@ -115,19 +137,51 @@ class SyncMemory:
             )
         )
 
-    def recall(self, query: str, *, limit: int = 5) -> list[dict[str, Any]]:
-        """Hybrid-recall memories for ``query`` — see :meth:`Memory.recall`."""
-        return self._submit(self._mem.recall(query, limit=limit))  # type: ignore[union-attr]
+    def recall(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        search_mode: str = "hybrid",
+        min_confidence: float | None = None,
+        max_sensitivity: str | None = None,
+        enable_activation: bool | None = None,
+    ) -> list[dict[str, Any]]:
+        """Hybrid-recall memories for ``query``.
 
-    def recall_with_confidence(self, query: str, *, limit: int = 5) -> dict[str, Any]:
-        """Recall plus calibrated confidence metadata."""
+        Signature mirrors :meth:`Memory.recall` exactly — lifecycle/retrieval
+        controls (``search_mode``, ``min_confidence``, ``max_sensitivity``,
+        ``enable_activation``) are part of the same surface, not async-only
+        features.
+        """
         return self._submit(
-            self._mem.recall_with_confidence(query, limit=limit)  # type: ignore[union-attr]
+            lambda: self._mem.recall(  # type: ignore[union-attr]
+                query,
+                limit=limit,
+                search_mode=search_mode,
+                min_confidence=min_confidence,
+                max_sensitivity=max_sensitivity,
+                enable_activation=enable_activation,
+            )
+        )
+
+    def recall_with_confidence(
+        self, query: str, *, limit: int = 5, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Recall plus calibrated confidence metadata.
+
+        Accepts the same retrieval kwargs as the async surface (including
+        ``as_of``/``valid_at`` time-travel frames).
+        """
+        return self._submit(
+            lambda: self._mem.recall_with_confidence(query, limit=limit, **kwargs)  # type: ignore[union-attr]
         )
 
     def forget(self, obs_id: int, *, reason: str | None = None) -> bool:
         """Retract an observation. Idempotent: second call returns False."""
-        return self._submit(self._mem.forget(obs_id, reason=reason))  # type: ignore[union-attr]
+        return self._submit(
+            lambda: self._mem.forget(obs_id, reason=reason)  # type: ignore[union-attr]
+        )
 
     def close(self) -> None:
         """Close the engine and stop the hosted loop. Idempotent."""

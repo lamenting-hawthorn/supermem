@@ -68,7 +68,7 @@ Violating this creates circular import chains that are hard to debug.
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # Install all workspace packages + dev deps
-uv sync
+uv sync --extra mcp  # installs the MCP adapter used by the test surface
 
 # Run tests
 uv run pytest tests/ -v
