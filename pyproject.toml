@@ -1,6 +1,6 @@
 [project]
 name = "supermem"
-version = "0.4.0"
+version = "0.5.0"
 description = "Persistent AI memory without RAG — lifecycle-aware local retrieval"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -33,10 +33,6 @@ dependencies = [
     # fastembed: local ONNX embedder — default provider for the sqlite-vec tier
     "fastembed>=0.7.3",
 
-    # ── MCP server ────────────────────────────────────────────────────────────
-    "fastmcp",
-    "pygments>=2.19.2",
-
     # ── LLM clients (cloud — lightweight) ────────────────────────────────────
     "openai>=1.30.0",
     "aiofiles",
@@ -46,12 +42,15 @@ dependencies = [
     # ── CLI ───────────────────────────────────────────────────────────────────
     "rich>=13.7.0",
     "tenacity>=9.1.4",
-
-    # ── Code formatting (used by the restricted local executor) ─────────────
-    "black",
 ]
 
 [project.optional-dependencies]
+# MCP server adapter (Claude Desktop, Cursor, stdio+HTTP) — the core memory
+# engine and Python SDK do not need it. Install with: pip install supermem[mcp]
+mcp = [
+    "fastmcp>=2.0.0",
+    "pygments>=2.19.2",
+]
 # Optional loopback HTTP dashboard and API (separate from core MCP)
 worker = [
     "fastapi>=0.111.0",
@@ -74,6 +73,7 @@ claude = [
 ]
 # Everything
 all = [
+    "supermem[mcp]",
     "supermem[worker]",
     "supermem[vector]",
     "supermem[local]",
@@ -103,6 +103,7 @@ packages = [
 
 [dependency-groups]
 dev = [
+    "black",
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
     "pytest-asyncio>=0.23.0",

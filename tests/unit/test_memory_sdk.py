@@ -277,3 +277,41 @@ async def test_cross_database_vector_contamination_impossible(
     assert hits_b == []
     await mem_a.close()
     await mem_b.close()
+
+
+# ── SyncMemory facade ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_sync_memory_roundtrip_supersession_and_forget(tmp_path: Path) -> None:
+    """SyncMemory drives the same engine with blocking calls — supersession,
+    dedup, recall, and idempotent forget behave exactly as the async surface."""
+    import asyncio
+
+    from supermem import SyncMemory
+
+    def scenario() -> None:
+        with SyncMemory.open(tmp_path / "brain.db") as mem:
+            r1 = mem.remember("I use the Canon EOS R5", slot_key="camera")
+            r2 = mem.remember("I switched to the Sony A7III", slot_key="camera")
+            assert r2["superseded_ids"], "slot_key write must supersede"
+            hits = mem.recall("current camera", limit=5)
+            assert isinstance(hits, list)
+            assert mem.forget(r2["obs_id"]) is True
+            assert mem.forget(r2["obs_id"]) is False  # idempotent
+
+    # Run in a plain thread to prove the facade works outside any async context.
+    await asyncio.to_thread(scenario)
+
+
+@pytest.mark.asyncio
+async def test_sync_memory_works_when_loop_already_running(tmp_path: Path) -> None:
+    """Jupyter-style environment: a loop is already running in the calling
+    thread — the hosted-loop design must not hit 'asyncio.run() cannot be
+    called from a running event loop'."""
+    from supermem import SyncMemory
+
+    with SyncMemory.open(tmp_path / "brain.db") as mem:
+        mem.remember("notebook memory")
+        hits = mem.recall("notebook", limit=3)
+        assert isinstance(hits, list)

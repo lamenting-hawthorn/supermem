@@ -25,7 +25,12 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: uv sync --frozen
+        # CI covers the mcp_server adapter surface, so the development
+        # environment installs the mcp extra (fastapi/uvicorn for worker tests
+        # are already in the dev group; vector/local/claude extras self-skip
+        # as they did before the split). End users pick subsets — verification
+        # covers what shipped core plus the mcp adapter.
+        run: uv sync --frozen --extra mcp
 
       # Ruff and mypy are invoked via pinned uvx tools instead of `uv run`
       # because they are CI tools, not runtime package dependencies.

@@ -100,12 +100,12 @@ check-uv:
 # Install dependencies using uv (skips LM Studio — use for API-only / CI)
 install-api: check-uv
 	@echo "Installing dependencies with uv (API mode — skipping LM Studio)..."
-	uv sync
+	uv sync --extra mcp
 
 # Install dependencies using uv
 install: check-uv
 	@echo "Installing top-level workspace with uv..."
-	uv sync
+	uv sync --extra mcp
 	@if [ "$$(uname -s)" = "Darwin" ]; then \
 		if ! command -v lms > /dev/null; then \
 			echo "lms not found. Installing lms..."; \

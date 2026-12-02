@@ -17,7 +17,9 @@ WORKDIR /build
 COPY . .
 
 # Install all workspace deps (no dev group)
-RUN uv sync --frozen --no-dev
+# The image serves MCP over stdio/HTTP — the mcp extra restores the
+# pre-0.5.0 runtime surface after the dependency split.
+RUN uv sync --frozen --no-dev --extra mcp
 
 # ── Runtime ───────────────────────────────────────────────────────────────────
 FROM python:3.11-slim AS runtime

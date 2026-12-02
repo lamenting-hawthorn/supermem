@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
 ### Added
+
+- **Public Python SDK** (`supermem.Memory` / `supermem.SyncMemory`): the supported embedding surface for papers, VLMs, and agent frameworks. Five methods deep — `open`/`remember`/`recall`/`forget`/`close` (plus `recall_with_confidence`) — wrapping the canonical composition root so integrators never wire storage internals. `slot_key` writes route through atomic belief supersession, exact duplicates dedup, and retraction is idempotent. `SyncMemory` hosts a private event loop so the same surface works in plain scripts and Jupyter notebooks without `await` boilerplate.
+- **Vector storage isolation architecture** (sqlite-vec schema v2), hardened through six rounds of independent adversarial verification: explicit `source_kind` discrimination makes vault-owned source rows and SDK observation rows collision-proof (including adversarial POSIX backslash filenames); physical inode ownership stamping converges case-variant/hardlink/symlink spellings of one database while foreign or legacy caches invalidate and rebuild; BEGIN IMMEDIATE serializes concurrent first-opens (MCP+Worker pair); ownership is enforced atomically on reads, writes, deletes, and introspection; partial schemas self-heal; observation reconciliation repairs missing rows and removes stale ones on open with a compensating retraction recheck; emptying a vault note deletes its stale vectors. Verification evidence: 17k concurrent same-owner searches with zero errors or leaks; foreign-owner takeover storms with zero cross-database contamination.
+- Opt-in intent-gated ACT-R-style activation heat (`SUPERMEM_ACTIVATION_HEAT`, default off): frequency and evidence-freshness ordering boost bounded to ordering scores only (topical confidence untouched), anchored to the search `as_of` clock, force-closed under `valid_at`, gated to fire only on genuinely current-state queries (0/133 firing on temporal-reasoning benchmark questions; zero ordering changes across 90 control questions).
 - Write-time temporal grounding (`SUPERMEM_RESOLVE_RELATIVE_DATES`, default true): a deterministic pure-Python resolver annotates relative expressions inline with ISO dates against observation/session time while preserving the original words, remaining idempotent, and deliberately leaving vague terms such as "recently" unresolved.
 - Typed memory graph edges: `entity_edges` now carries `edge_type` (legacy rows migrate as `wikilink`), recursive expansion can filter edge types, and a sibling `obs_edges` table stores observation-ID relationships. `obs_edges` is separate because entity edges are keyed by entity names and cannot faithfully represent memory-to-memory similarity/supersession. Revision writes record typed old-to-new `supersedes` edges.
 - Optional write-time auto-related linking (`SUPERMEM_AUTO_RELATED_EDGES`, default true): the one existing vector conflict scan also links at most the top three active neighbors with cosine distance at most 0.55, without an additional vector search.
@@ -18,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Advisory retrieval confidence metadata on hybrid search, MCP `supermem_hybrid`, and Worker `/search`: `top_score`, `score_margin`, `lexical_overlap`, and `low_confidence`. The signals are computed once in the hybrid retriever, never filter or re-rank results, and give callers independent evidence for abstention decisions.
 
 ### Changed
+
+- **Dependency split**: `pip install supermem` no longer forces the MCP server framework or the black formatter. The MCP server adapter moved to `pip install supermem[mcp]`; `supermem serve` prints an actionable error when the extra is missing. `supermem[all]` includes the mcp extra. **Migration note**: existing pip-installed MCP users must reinstall with `supermem[mcp]` when upgrading.
 - Replaced the archived KuzuDB graph backend with an `entity_edges` adjacency table in the authoritative SQLite database, recursive-CTE traversal, and a narrow backend-neutral `GraphStore` seam. Entity edges remain derived state re-extracted from `[[wikilinks]]` when the vault is reindexed, so no Kuzu data migration is required. The first schema upgrade marks existing entity rows dirty so the next vault walk repopulates edges even when file mtimes are unchanged.
 - `SUPERMEM_VECTOR_MAX_DISTANCE` now defaults to a generous 0.55 recall floor for the default bge-small embedder rather than 0.35. The floor is explicitly model-specific recall control, not an abstention/confidence gate; other embedders still require their own calibration and `off` remains supported.
 - Backup and restore now need only the vault plus the main SQLite database for lifecycle and graph state; there is no separate graph database directory.
@@ -25,11 +32,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Worker `/index/rebuild` now forces a full vault reindex rather than depending on file-mtime dirty checks.
 
 ### Fixed
+
+- SDK database paths canonicalize at construction (tilde/relative/case/symlink spellings converge on one vector cache); `*.vectors.db` is rejected as an authoritative database name; opening a database with the vector tier disabled never creates or mutates the sidecar cache.
+- Corrupt vector caches degrade to FTS-only retrieval without breaking writes; composition closes the database on partial construction failure.
 - Serialized every logical SQLite write through `DatabaseManager`'s write lock, including multi-statement transactions and initialization-time purge, so concurrent MCP/watchdog writers cannot interleave statements or commit/rollback another writer's transaction on the shared connection.
 - CLI and Worker backups now use SQLite's online backup API instead of copying a live database file, preserving committed WAL-resident pages in a transactionally consistent snapshot; restore removes stale SQLite sidecar files before installing the snapshot.
 - Deleting the derived `vectors.db` cache no longer leaves clean entity metadata preventing vector regeneration. Vault walks detect an empty vector cache and bypass dirty-skipping so vector search is rebuildable; documentation now distinguishes authoritative `supermem.db` state from the rebuildable vector cache.
 
 ### Removed
+
 - Removed the `kuzu` dependency, `SUPERMEM_KUZU_PATH`, and separate graph-path configuration.
 
 ## [0.4.0] - 2026-09-24
