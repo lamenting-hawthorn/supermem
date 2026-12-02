@@ -53,8 +53,8 @@ Semantic recall uses the embedded sqlite-vec tier with the local bge-small
 embedder — no LLM ingest cost and no external services. State lives in one
 authoritative SQLite database; vector embeddings sit in a rebuildable
 sidecar cache that never needs backing up. FTS-only writes are
-sub-millisecond; semantic writes pay one local embedding pass (low tens of
-milliseconds on CPU).
+sub-millisecond; semantic writes pay the local embedding cost — a query-side
+conflict scan plus document embedding, low tens of milliseconds on CPU.
 
 ---
 

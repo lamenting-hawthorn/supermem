@@ -79,7 +79,19 @@ class SyncMemory:
         # loop — never self — so GC is unimpeded. Explicit close() remains the
         # correct lifecycle: it closes the database cleanly, whose ordering
         # the finalizer cannot guarantee.
-        weakref.finalize(self, _stop_dropped_loop, self._loop)
+        #
+        # atexit=False is load-bearing: instances still live at interpreter
+        # exit are owned by the _shutdown_all atexit handler, which closes
+        # them properly on their running loops. Finalizers run BEFORE that
+        # handler (reverse registration order), so an exit-time finalizer
+        # would stop the loop first and leave Memory.close stranded against
+        # its 10s timeout — observed as slow noisy interpreter shutdown.
+        # NOTE: the atexit behavior is controlled by the writable property,
+        # not a constructor kwarg — on Python 3.11 finalize passes unknown
+        # kwargs through to the callback, which raises TypeError and the
+        # loop is never stopped (verified empirically).
+        fin = weakref.finalize(self, _stop_dropped_loop, self._loop)
+        setattr(fin, "atexit", False)  # typeshed lacks the writable property
 
     @classmethod
     def open(cls, db_path: str | Path, *, vector: bool = True) -> "SyncMemory":
