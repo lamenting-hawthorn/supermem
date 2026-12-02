@@ -117,7 +117,14 @@ class SqliteVecManager:
         # diverge across later chdir() calls.
         self._path = canonicalize_storage_path(raw_path)
         self._owner_identity = (
-            str(canonicalize_storage_path(owner_db_path))
+            (
+                # Physical-identity tokens ("<dev>:<ino>") pass through verbatim;
+                # only real paths are canonicalized. Inode identity converges
+                # case-variant spellings of one database file.
+                str(owner_db_path)
+                if ":" in str(owner_db_path) and not Path(str(owner_db_path)).is_absolute()
+                else str(canonicalize_storage_path(owner_db_path))
+            )
             if owner_db_path is not None
             else "unknown"
         )
@@ -156,7 +163,13 @@ class SqliteVecManager:
 
     def init(self) -> None:
         """Import/verify the extension, create the meta schema, read any
-        persisted embedding identity. Never raises."""
+        persisted embedding identity. Never raises.
+
+        Disabled managers are pure no-ops: opening a database with the vector
+        tier off must not even create the sidecar file.
+        """
+        if not self._enabled:
+            return
         try:
             self._ext_path = _extension_loadable_path()
         except Exception as exc:
@@ -277,7 +290,6 @@ class SqliteVecManager:
         owner_mismatch = (
             tables
             and self._owner_identity != "unknown"
-            and owner is not None
             and owner != self._owner_identity
         )
         if tables and (version != _SCHEMA_VERSION or owner_mismatch):
@@ -329,6 +341,41 @@ class SqliteVecManager:
             yield conn
         finally:
             conn.close()
+
+    def _restamp_identity(self, conn: sqlite3.Connection) -> None:
+        """Re-stamp schema version + owner — idempotent, safe inside any write tx."""
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS vec_meta(key TEXT PRIMARY KEY, value TEXT)"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO vec_meta(key, value) VALUES (?, ?)",
+            (_SCHEMA_VERSION_KEY, _SCHEMA_VERSION),
+        )
+        if self._owner_identity != "unknown":
+            conn.execute(
+                "INSERT OR REPLACE INTO vec_meta(key, value) VALUES (?, ?)",
+                (_OWNER_KEY, self._owner_identity),
+            )
+
+    def _owner_matches(self, conn: sqlite3.Connection) -> bool:
+        """Fail-closed per-write ownership re-check (fix: init-only enforcement).
+
+        An already-initialized manager whose cache was taken over by another
+        database must stop writing — losing rebuildable vector rows is correct,
+        contaminating a foreign cache is not. Unknown-owner managers (direct
+        test/benchmark constructions) skip enforcement entirely.
+        """
+        if self._owner_identity == "unknown":
+            return True
+        try:
+            row = conn.execute(
+                "SELECT value FROM vec_meta WHERE key=?", (_OWNER_KEY,)
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return True  # meta table absent pre-schema — nothing to defend yet
+        if row is None:
+            return True  # unstamped cache: init-time invalidation handles adoption
+        return row[0] == self._owner_identity
 
     def _ensure_schema(self, conn: sqlite3.Connection, dim: int) -> None:
         """Create vec_chunks/chunks on first write; enforce stored dim."""
@@ -466,7 +513,14 @@ class SqliteVecManager:
                 raise VectorDimMismatchError("inconsistent vector dims within batch")
         with self._lock, self._connection() as conn:
             try:
+                if not self._owner_matches(conn):
+                    log.warning(
+                        "sqlite_vec_write_refused_foreign_cache",
+                        path=str(self._path),
+                    )
+                    return
                 self._ensure_schema(conn, first_dim)
+                self._restamp_identity(conn)
                 for chunks, vectors, obs_id, source_uri, source_kind in batch:
                     self._replace_source_rows(
                         conn, chunks, vectors, obs_id, source_uri, source_kind

@@ -460,6 +460,33 @@ async def _reconcile_observation_vectors(
                         batch_size=len(items),
                         error=str(exc),
                     )
+        if missing:
+            # Compensating recheck: a retraction landing after the active-id
+            # snapshot but before repair writes would otherwise resurrect the
+            # retracted plaintext in the derived cache. Re-read authoritative
+            # state and delete rows written for ids no longer active. The
+            # residual window (retraction after this recheck) is eventual-
+            # consistency by design and closes on the next open; composition's
+            # own retraction path deletes vectors synchronously.
+            try:
+                still_active = set(await db.list_vectorizable_observation_ids())
+                resurrected = sorted(set(missing) - still_active)
+                for obs_id in resurrected:
+                    try:
+                        await vector.delete_obs(obs_id)
+                    except Exception as exc:
+                        log.warning(
+                            "observation_vector_compensate_failed",
+                            obs_id=obs_id,
+                            error=str(exc),
+                        )
+                if resurrected:
+                    log.info(
+                        "observation_vector_compensated_retraction_race",
+                        count=len(resurrected),
+                    )
+            except Exception as exc:
+                log.warning("observation_vector_recheck_failed", error=str(exc))
         if stale or missing:
             log.info(
                 "observation_vector_reconciled",
@@ -494,6 +521,11 @@ async def open_memory_stores(
         )
     # Canonicalize once so relative paths survive later chdir() and symlink
     # aliases of one logical database converge on a single vector sidecar.
+    if db_path is not None and str(db_path).lower().endswith(".vectors.db"):
+        raise ValueError(
+            "database names ending in '.vectors.db' are reserved for vector "
+            "sidecar files; choose another name"
+        )
     resolved_db = canonicalize_storage_path(db_path) if db_path is not None else None
     db = DatabaseManager(resolved_db)
     await db.init()
@@ -522,6 +554,17 @@ async def open_memory_stores(
             assert resolved_db is not None  # non-default path requires explicit db
             vectors_path = resolved_db.parent / f"{resolved_db.name}.vectors.db"
             owner_db = resolved_db
+        # Owner identity is physical (device+inode) once the db file exists:
+        # case-variant spellings on case-insensitive filesystems and hardlink
+        # aliases of one database converge instead of invalidating each
+        # other's cache. sqlite itself cannot serve one WAL database through
+        # concurrent hardlink names safely, so hardlink convergence here is
+        # best-effort identity, not a supported multi-name workload.
+        try:
+            st = owner_db.stat()
+            owner_db = f"{st.st_dev}:{st.st_ino}"  # type: ignore[assignment]
+        except OSError:
+            pass
         vector = create_vector_manager(
             db_path=vectors_path, enabled=vector_enabled, owner_db_path=owner_db
         )
