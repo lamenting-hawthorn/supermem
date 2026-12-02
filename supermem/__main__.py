@@ -39,6 +39,15 @@ if str(_ROOT) not in sys.path:
 
 def cmd_serve(args: argparse.Namespace) -> None:
     """Start the MCP server. Optionally also start the Worker HTTP service."""
+    try:
+        import fastmcp  # noqa: F401
+    except ImportError:
+        print(
+            "The MCP server requires the mcp extra.\n"
+            "Install it with: pip install supermem[mcp]",
+            flush=True,
+        )
+        sys.exit(2)
     if args.worker:
         print("Starting supermem MCP server + Worker HTTP API…", flush=True)
         # Start worker in a subprocess alongside the MCP server

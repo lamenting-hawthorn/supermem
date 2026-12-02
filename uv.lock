@@ -4517,19 +4517,16 @@ wheels = [
 
 [[package]]
 name = "supermem"
-version = "0.4.0"
+version = "0.5.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles" },
     { name = "aiosqlite" },
-    { name = "black" },
     { name = "fastembed" },
-    { name = "fastmcp" },
     { name = "httpx" },
     { name = "jinja2" },
     { name = "openai" },
     { name = "pydantic" },
-    { name = "pygments" },
     { name = "python-dotenv" },
     { name = "rich" },
     { name = "sqlite-vec" },
@@ -4543,7 +4540,9 @@ all = [
     { name = "anthropic" },
     { name = "chromadb" },
     { name = "fastapi" },
+    { name = "fastmcp" },
     { name = "huggingface-hub" },
+    { name = "pygments" },
     { name = "sentence-transformers" },
     { name = "transformers" },
     { name = "uvicorn", extra = ["standard"] },
@@ -4557,6 +4556,10 @@ local = [
     { name = "transformers" },
     { name = "vllm", marker = "sys_platform != 'darwin'" },
 ]
+mcp = [
+    { name = "fastmcp" },
+    { name = "pygments" },
+]
 vector = [
     { name = "chromadb" },
     { name = "sentence-transformers" },
@@ -4568,6 +4571,7 @@ worker = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "black" },
     { name = "fastapi" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -4580,17 +4584,16 @@ requires-dist = [
     { name = "aiofiles" },
     { name = "aiosqlite", specifier = ">=0.22.1" },
     { name = "anthropic", marker = "extra == 'claude'", specifier = ">=0.30.0" },
-    { name = "black" },
     { name = "chromadb", marker = "extra == 'vector'", specifier = ">=0.4.0" },
     { name = "fastapi", marker = "extra == 'worker'", specifier = ">=0.111.0" },
     { name = "fastembed", specifier = ">=0.7.3" },
-    { name = "fastmcp" },
+    { name = "fastmcp", marker = "extra == 'mcp'", specifier = ">=2.0.0" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "huggingface-hub", marker = "extra == 'local'", specifier = ">=0.34.3" },
     { name = "jinja2" },
     { name = "openai", specifier = ">=1.30.0" },
     { name = "pydantic", specifier = ">=2.0.0" },
-    { name = "pygments", specifier = ">=2.19.2" },
+    { name = "pygments", marker = "extra == 'mcp'", specifier = ">=2.19.2" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "rich", specifier = ">=13.7.0" },
     { name = "sentence-transformers", marker = "extra == 'vector'", specifier = ">=3.0.0" },
@@ -4598,6 +4601,7 @@ requires-dist = [
     { name = "structlog", specifier = ">=24.0.0" },
     { name = "supermem", extras = ["claude"], marker = "extra == 'all'" },
     { name = "supermem", extras = ["local"], marker = "extra == 'all'" },
+    { name = "supermem", extras = ["mcp"], marker = "extra == 'all'" },
     { name = "supermem", extras = ["vector"], marker = "extra == 'all'" },
     { name = "supermem", extras = ["worker"], marker = "extra == 'all'" },
     { name = "tenacity", specifier = ">=9.1.4" },
@@ -4606,10 +4610,11 @@ requires-dist = [
     { name = "vllm", marker = "sys_platform != 'darwin' and extra == 'local'", specifier = ">=0.5.5" },
     { name = "watchdog", specifier = ">=6.0.0" },
 ]
-provides-extras = ["worker", "vector", "local", "claude", "all"]
+provides-extras = ["mcp", "worker", "vector", "local", "claude", "all"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "black" },
     { name = "fastapi", specifier = ">=0.111.0" },
     { name = "pytest", specifier = ">=7.0.0" },
     { name = "pytest-asyncio", specifier = ">=0.23.0" },

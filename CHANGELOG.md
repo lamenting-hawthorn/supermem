@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-03
+
+### Added
+- **Public Python SDK** (`supermem.Memory` / `supermem.SyncMemory`): the supported embedding surface for papers, VLMs, and agent frameworks. Five methods deep — `open`/`remember`/`recall`/`forget`/`close` (plus `recall_with_confidence`) — wrapping the canonical composition root so integrators never wire storage internals. `slot_key` writes route through atomic belief supersession, exact duplicates dedup, and retraction is idempotent. `SyncMemory` hosts a private event loop so the same surface works in plain scripts and Jupyter notebooks without `await` boilerplate.
+- **Vector storage isolation architecture** (sqlite-vec schema v2), hardened through six rounds of independent adversarial verification: explicit `source_kind` discrimination makes vault-owned source rows and SDK observation rows collision-proof (including adversarial POSIX backslash filenames); physical inode ownership stamping converges case-variant/hardlink/symlink spellings of one database while foreign or legacy caches invalidate and rebuild; BEGIN IMMEDIATE serializes concurrent first-opens (MCP+Worker pair); ownership is enforced atomically on reads, writes, deletes, and introspection; partial schemas self-heal; observation reconciliation repairs missing rows and removes stale ones on open with a compensating retraction recheck; emptying a vault note deletes its stale vectors. Verification evidence: 17k concurrent same-owner searches with zero errors or leaks; foreign-owner takeover storms with zero cross-database contamination.
+- Opt-in intent-gated ACT-R-style activation heat (`SUPERMEM_ACTIVATION_HEAT`, default off): frequency and evidence-freshness ordering boost bounded to ordering scores only (topical confidence untouched), anchored to the search `as_of` clock, force-closed under `valid_at`, gated to fire only on genuinely current-state queries (0/133 firing on temporal-reasoning benchmark questions; zero ordering changes across 90 control questions).
+
+### Changed
+- **Dependency split**: `pip install supermem` no longer forces the MCP server framework or the black formatter. The MCP server adapter moved to `pip install supermem[mcp]`; `supermem serve` prints an actionable error when the extra is missing. `supermem[all]` includes the mcp extra. **Migration note**: existing pip-installed MCP users must reinstall with `supermem[mcp]` when upgrading.
+
+### Fixed
+- SDK database paths canonicalize at construction (tilde/relative/case/symlink spellings converge on one vector cache); `*.vectors.db` is rejected as an authoritative database name; opening a database with the vector tier disabled never creates or mutates the sidecar cache.
+- Corrupt vector caches degrade to FTS-only retrieval without breaking writes; composition closes the database on partial construction failure.
+
 ## [Unreleased]
 
 ### Added

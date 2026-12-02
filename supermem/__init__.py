@@ -14,8 +14,9 @@ except PackageNotFoundError:
 
 if TYPE_CHECKING:
     from supermem.memory import Memory
+    from supermem.sync_memory import SyncMemory
 
-__all__ = ["Memory"]
+__all__ = ["Memory", "SyncMemory"]
 
 
 def __getattr__(name: str):
@@ -26,4 +27,8 @@ def __getattr__(name: str):
         from supermem.memory import Memory
 
         return Memory
+    if name == "SyncMemory":
+        from supermem.sync_memory import SyncMemory
+
+        return SyncMemory
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

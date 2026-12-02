@@ -29,10 +29,35 @@ retrieval stops at lifecycle-aware tiers 1–3; raw-vault Agent navigation (Tier
 
 ---
 
-## Quick Start (Personal, No GPU)
+## Python SDK (Embed in Agents, VLMs, Papers)
 
 ```bash
 pip install supermem
+```
+
+```python
+from supermem import SyncMemory  # plain blocking calls — no async boilerplate
+
+mem = SyncMemory.open("./brain.db")
+mem.remember("Switched to the Sony A7III", slot_key="camera")  # slot_key = update path
+hits = mem.recall("suggest lenses for my camera", limit=5)
+mem.close()
+```
+
+The async surface (`from supermem import Memory`) exposes the same five methods
+(`open` / `remember` / `recall` / `forget` / `close`, plus
+`recall_with_confidence`) for async applications. Both wrap the canonical
+composition root: lifecycle-aware supersession, retraction, validity windows,
+and sensitivity behave exactly as they do through the MCP/Worker adapters.
+Semantic recall uses the embedded sqlite-vec tier with the local bge-small
+embedder — no LLM ingest cost, sub-millisecond writes, one SQLite file.
+
+---
+
+## Quick Start (Personal, No GPU)
+
+```bash
+pip install "supermem[mcp]"
 
 # Point supermem at a directory of markdown files
 export SUPERMEM_VAULT_PATH=~/notes
