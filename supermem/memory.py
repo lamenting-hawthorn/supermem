@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from supermem.composition import MemoryStores, open_memory_stores
+from supermem.config import canonicalize_storage_path
 
 
 class Memory:
@@ -59,7 +60,12 @@ class Memory:
                 "opens per-operation connections, so in-memory vector state "
                 "cannot persist across operations. Use a temporary file path."
             )
-        path = Path(db_path).expanduser().resolve()
+        if str(db_path).endswith(".vectors.db"):
+            raise ValueError(
+                "database names ending in '.vectors.db' are reserved for "
+                "vector sidecar files; choose another name"
+            )
+        path = canonicalize_storage_path(db_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         stores = await open_memory_stores(path, vector_enabled=vector)
         return cls(stores, path)

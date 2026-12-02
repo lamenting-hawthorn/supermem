@@ -101,6 +101,12 @@ class UnavailableVectorManager:
     async def has_any_vectors(self) -> bool:
         return False
 
+    async def has_any_source_vectors(self) -> bool:
+        return False
+
+    async def indexed_observation_ids(self) -> set[int]:
+        return set()
+
     async def delete_by_source(self, source_uri: str) -> None:
         pass
 
@@ -116,6 +122,7 @@ def create_vector_manager(
     *,
     db_path: Any = None,
     enabled: bool | None = None,
+    owner_db_path: Any = None,
 ) -> Any:
     """Construct the configured/selected vector manager.
 
@@ -138,7 +145,9 @@ def create_vector_manager(
         if _import_sqlite_vec() is not None:
             from supermem.storage.vector_sqlite import SqliteVecManager
 
-            return SqliteVecManager(db_path=db_path, enabled=enabled)
+            return SqliteVecManager(
+                db_path=db_path, enabled=enabled, owner_db_path=owner_db_path
+            )
         if selected == "sqlite":
             return UnavailableVectorManager(reason="sqlite-vec not installed")
         log.info("vector_backend_fallback", from_="sqlite", to="chroma")

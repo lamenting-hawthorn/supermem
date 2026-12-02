@@ -29,6 +29,7 @@ from supermem.capture.relative_dates import resolve_relative_dates
 from supermem.config import (
     SUPERMEM_DB_PATH,
     auto_related_edges_enabled_from_env,
+    canonicalize_storage_path,
     exact_dedup_enabled_from_env,
     fact_extraction_enabled_from_env,
     preference_extraction_enabled_from_env,
@@ -36,7 +37,11 @@ from supermem.config import (
     semantic_dedup_enabled_from_env,
 )
 from supermem.core.graph_store import GraphStore
-from supermem.core.vector_store import VectorStore
+from supermem.core.vector_store import (
+    VECTOR_SOURCE_KIND_OBSERVATION,
+    VectorStore,
+    observation_source_uri,
+)
 from supermem.logging import get_logger
 from supermem.privacy import PrivacyFilter
 from supermem.retrieval.hybrid import HybridRetriever
@@ -264,7 +269,9 @@ class MemoryStores:
         if self.vector is not None and self.vector.available:
             try:
                 await self.vector.upsert_chunks(
-                    [content], obs_id=new_id, source_uri=f"obs://{new_id}"
+                    [content],
+                    obs_id=new_id,
+                    source_kind=VECTOR_SOURCE_KIND_OBSERVATION,
                 )
             except Exception as exc:
                 log.warning(
@@ -373,7 +380,94 @@ class MemoryStores:
 
 def _default_db_path() -> Path:
     """Canonicalized configured default database path for alias detection."""
-    return Path(SUPERMEM_DB_PATH).expanduser().resolve()
+    return canonicalize_storage_path(SUPERMEM_DB_PATH)
+
+
+def _same_physical_file(a: Path, b: Path) -> bool:
+    """Inode-level equality — catches case-only macOS aliases and hardlinks.
+
+    Reliable here because ``db.init()`` has already created the file before
+    the comparison runs.
+    """
+    try:
+        return a.samefile(b)
+    except OSError:
+        return False
+
+
+async def _reconcile_observation_vectors(
+    db: DatabaseManager,
+    vector: VectorStore | None,
+) -> None:
+    """Repair observation-kind vector rows against authoritative SQLite state.
+
+    Set-difference reconciliation without watermarks: missing rows are
+    (re)embedded, stale rows removed. Rows missing after a transient embedding
+    failure stay missing, so repair retries on a later open. Never raises —
+    derived-cache maintenance must not prevent opening the authoritative
+    database. ``entity_content`` rows are excluded: their vectors are
+    full-file-content embeddings owned by the vault ingestion pipeline
+    (source-kind keyed by entity name), and obs-keyed replacement would
+    clobber that representation.
+
+    Snapshot order matters for cross-process safety: vector ids are read
+    BEFORE active database ids. Composition commits the authoritative row
+    before its vector upsert, so any vector id visible in the earlier
+    snapshot already has a committed row visible in the later snapshot —
+    a concurrent writer can cause redundant repair work but never deletion
+    of a fresh row.
+    """
+    if vector is None or not vector.available:
+        return
+    indexed_ids_fn = getattr(vector, "indexed_observation_ids", None)
+    if indexed_ids_fn is None:
+        return
+    try:
+        indexed_ids = await indexed_ids_fn()
+        active_ids = set(await db.list_vectorizable_observation_ids())
+
+        stale = sorted(indexed_ids - active_ids)
+        for obs_id in stale:
+            try:
+                await vector.delete_obs(obs_id)
+            except Exception as exc:
+                log.warning(
+                    "observation_vector_stale_delete_failed",
+                    obs_id=obs_id,
+                    error=str(exc),
+                )
+
+        missing = sorted(active_ids - indexed_ids)
+        batch_size = 128
+        for offset in range(0, len(missing), batch_size):
+            batch_ids = missing[offset : offset + batch_size]
+            rows = await db.get_vectorizable_observations(batch_ids)
+            items: list[tuple[list[str], int | None, str | None, str]] = [
+                (
+                    [row["content"]],
+                    int(row["id"]),
+                    observation_source_uri(int(row["id"])),
+                    VECTOR_SOURCE_KIND_OBSERVATION,
+                )
+                for row in rows
+            ]
+            if items:
+                try:
+                    await vector.upsert_many(items)
+                except Exception as exc:
+                    log.warning(
+                        "observation_vector_backfill_failed",
+                        batch_size=len(items),
+                        error=str(exc),
+                    )
+        if stale or missing:
+            log.info(
+                "observation_vector_reconciled",
+                missing=len(missing),
+                stale=len(stale),
+            )
+    except Exception as exc:
+        log.warning("observation_vector_reconcile_failed", error=str(exc))
 
 
 async def open_memory_stores(
@@ -388,7 +482,7 @@ async def open_memory_stores(
     database lifecycle; vector failure is logged and degrades to None so a
     partial backend never prevents the memory system from serving. When
     ``db_path`` is explicit, the vector store derives beside it
-    (``<stem>.vectors.db``) so isolated databases never share vector state;
+    (``<full-name>.vectors.db``) so isolated databases never share vector state;
     the default path (``db_path=None``) keeps the configured global vectors
     location used by the MCP/Worker servers.
     """
@@ -400,7 +494,7 @@ async def open_memory_stores(
         )
     # Canonicalize once so relative paths survive later chdir() and symlink
     # aliases of one logical database converge on a single vector sidecar.
-    resolved_db = Path(db_path).expanduser().resolve() if db_path is not None else None
+    resolved_db = canonicalize_storage_path(db_path) if db_path is not None else None
     db = DatabaseManager(resolved_db)
     await db.init()
 
@@ -408,23 +502,36 @@ async def open_memory_stores(
         graph = SqliteGraphStore(db)
         graph.init()
 
-        # Collision-free sidecar derivation: the full file name is embedded
-        # (``brain.db`` -> ``brain.db.vectors.db``), mirroring SQLite's own
-        # ``-wal``/``-shm`` sidecar convention, so same-stem databases with
-        # different extensions in one directory never share vector state.
-        # Opening the configured default database explicitly aliases to the
-        # configured global vectors path so SDK and MCP/Worker writes to the
-        # same authoritative database share one rebuildable vector cache.
-        if resolved_db is None or resolved_db == _default_db_path():
+        # Injective sidecar derivation for distinct canonical non-default
+        # databases: the full file name is embedded (``brain.db`` ->
+        # ``brain.db.vectors.db``), mirroring SQLite's own ``-wal``/``-shm``
+        # sidecar convention, so same-stem databases with different extensions
+        # in one directory never share vector state. Opening the configured
+        # default database explicitly (including through a case-only or
+        # hardlink alias — detected physically after init created the file)
+        # uses the configured global vectors path so SDK and MCP/Worker writes
+        # to the same authoritative database share one rebuildable cache.
+        default_db = _default_db_path()
+        is_default_alias = resolved_db is None or resolved_db == default_db
+        if not is_default_alias and resolved_db is not None:
+            is_default_alias = _same_physical_file(resolved_db, default_db)
+        if is_default_alias:
             vectors_path = None
+            owner_db = default_db
         else:
+            assert resolved_db is not None  # non-default path requires explicit db
             vectors_path = resolved_db.parent / f"{resolved_db.name}.vectors.db"
-        vector = create_vector_manager(db_path=vectors_path, enabled=vector_enabled)
+            owner_db = resolved_db
+        vector = create_vector_manager(
+            db_path=vectors_path, enabled=vector_enabled, owner_db_path=owner_db
+        )
         try:
             vector.init()
         except Exception as exc:
             log.warning("vector_init_failed", error=str(exc))
             vector = None
+
+        await _reconcile_observation_vectors(db, vector)
 
         retriever = HybridRetriever(db=db, graph=graph, vector=vector)
     except Exception:

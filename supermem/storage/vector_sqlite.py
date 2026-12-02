@@ -30,7 +30,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from supermem.config import SUPERMEM_VECTOR, SUPERMEM_VECTOR_MAX_DISTANCE
+from supermem.config import (
+    SUPERMEM_VECTOR,
+    SUPERMEM_VECTOR_MAX_DISTANCE,
+    canonicalize_storage_path,
+)
+from supermem.core.vector_store import (
+    VECTOR_SOURCE_KIND_OBSERVATION,
+    validate_vector_write,
+)
 from supermem.logging import get_logger
 from supermem.storage.embedding import (
     format_identity,
@@ -43,6 +51,17 @@ log = get_logger(__name__)
 
 _IDENTITY_KEY = "embedding_identity"
 _DIM_KEY = "embedding_dim"
+_SCHEMA_VERSION_KEY = "vector_schema_version"
+# v2 adds the source_kind discriminator: observation rows replace/delete by
+# obs_id, source rows by (kind, source_uri), and the vault namespace can never
+# masquerade as memory-owned rows. v1/unversioned caches are invalidated on
+# open — rows carry no database identity and may be cross-contaminated, so no
+# in-place migration can partition them safely; the cache is rebuildable.
+_SCHEMA_VERSION = "2"
+# Canonical path of the authoritative database this cache serves, or "unknown"
+# for pre-ownership rows. A mismatch means the rows belong to another database
+# and the cache must be invalidated rather than trusted.
+_OWNER_KEY = "owner_db"
 
 
 def _default_vectors_db_path() -> Path:
@@ -90,9 +109,17 @@ class SqliteVecManager:
         *,
         embedder: tuple[dict[str, Any], Any] | None = None,
         enabled: bool | None = None,
+        owner_db_path: Path | None = None,
     ):
-        self._path = (
-            Path(db_path) if db_path is not None else _default_vectors_db_path()
+        raw_path = db_path if db_path is not None else _default_vectors_db_path()
+        # Canonicalize at capture time: literal-tilde/relative spellings freeze
+        # into one absolute target here, so per-operation connections can never
+        # diverge across later chdir() calls.
+        self._path = canonicalize_storage_path(raw_path)
+        self._owner_identity = (
+            str(canonicalize_storage_path(owner_db_path))
+            if owner_db_path is not None
+            else "unknown"
         )
         # Construction-time resolution: explicit param wins, otherwise the
         # module-global flag (which tests patch per-module before construction).
@@ -147,6 +174,7 @@ class SqliteVecManager:
                     "CREATE TABLE IF NOT EXISTS vec_meta("
                     "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
                 )
+                self._invalidate_legacy_cache(conn)
                 row = conn.execute(
                     "SELECT value FROM vec_meta WHERE key=?", (_IDENTITY_KEY,)
                 ).fetchone()
@@ -214,6 +242,68 @@ class SqliteVecManager:
 
     # ── Connection handling ──────────────────────────────────────────────────
 
+    def _invalidate_legacy_cache(self, conn: sqlite3.Connection) -> None:
+        """Drop v1/unversioned or foreign-owned vector tables; stamp v2 + owner.
+
+        Two independent invalidation triggers:
+        - schema version missing/not v2: v1 rows are untrusted derived state —
+          they carry no database identity (cross-database sharing was possible
+          pre-canonicalization) and their ``obs://`` keys are ambiguous with
+          adversarial vault entity names, so no in-place migration can
+          partition them safely;
+        - owner mismatch: this cache file belongs to a different authoritative
+          database (shared/reused vector paths), so its rows can never serve
+          this database correctly.
+
+        Runs only when the vector tier is enabled — a disabled inspection open
+        must never destroy a cache it cannot rebuild. sqlite serializes the
+        DROP/CREATE transaction across processes (the MCP+Worker pair opens
+        the same stores concurrently), so concurrent first-opens degrade to
+        duplicated rebuild work, never corrupted schema. Rebuild happens
+        through the vault reindex plus observation-vector reconciliation.
+        """
+        if not self._enabled:
+            return
+        tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name IN ('chunks', 'vec_chunks')"
+            )
+        }
+        meta_rows = dict(conn.execute("SELECT key, value FROM vec_meta").fetchall())
+        version = meta_rows.get(_SCHEMA_VERSION_KEY)
+        owner = meta_rows.get(_OWNER_KEY)
+        owner_mismatch = (
+            tables
+            and self._owner_identity != "unknown"
+            and owner is not None
+            and owner != self._owner_identity
+        )
+        if tables and (version != _SCHEMA_VERSION or owner_mismatch):
+            reason = (
+                "v1_source_namespace_ambiguous"
+                if version != _SCHEMA_VERSION
+                else "owner_database_mismatch"
+            )
+            conn.execute("DROP TABLE IF EXISTS vec_chunks")
+            conn.execute("DROP TABLE IF EXISTS chunks")
+            conn.execute("DELETE FROM vec_meta")
+            log.warning(
+                "sqlite_vec_cache_invalidated",
+                path=str(self._path),
+                reason=reason,
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO vec_meta(key, value) VALUES (?, ?)",
+            (_SCHEMA_VERSION_KEY, _SCHEMA_VERSION),
+        )
+        if self._owner_identity != "unknown":
+            conn.execute(
+                "INSERT OR REPLACE INTO vec_meta(key, value) VALUES (?, ?)",
+                (_OWNER_KEY, self._owner_identity),
+            )
+
     def _new_connection(self) -> sqlite3.Connection:
         """Open a fresh connection with the sqlite-vec extension loaded.
 
@@ -262,20 +352,24 @@ class SqliteVecManager:
         conn.execute(
             f"CREATE VIRTUAL TABLE vec_chunks USING vec0("
             f"embedding float[{dim}], "
-            f"+source_uri TEXT, +obs_id INT, +chunk_index INT)"
+            f"+source_uri TEXT, +source_kind TEXT, +obs_id INT, +chunk_index INT)"
         )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS chunks("
             "id INTEGER PRIMARY KEY, "
             "source_uri TEXT NOT NULL, "
+            "source_kind TEXT NOT NULL CHECK ("
+            "source_kind IN ('source', 'observation')), "
             "obs_id INT, "
             "chunk_index INT NOT NULL, "
             "text TEXT NOT NULL, "
             "vec_rowid INTEGER NOT NULL)"
         )
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source_uri)"
+            "CREATE INDEX IF NOT EXISTS idx_chunks_source_kind_uri "
+            "ON chunks(source_kind, source_uri)"
         )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_obs_id ON chunks(obs_id)")
         identity_with_dim = dict(self._active_identity or {})
         identity_with_dim["dim"] = dim
         conn.executemany(
@@ -295,53 +389,88 @@ class SqliteVecManager:
         chunks: list[str],
         vectors: list[list[float]],
         obs_id: int | None,
-        source_uri: str | None,
+        source_uri: str,
+        source_kind: str,
     ) -> None:
         import sqlite_vec
 
-        if source_uri is not None:
+        # Observation rows replace structurally by obs_id — globally unique,
+        # database-owned, and never attacker-influenceable; this also retires
+        # any stale duplicate representations of the same observation. Source
+        # rows replace by (kind, source_uri): vault files need the stable
+        # entity key because each revision writes a fresh entity_content id.
+        if source_kind == VECTOR_SOURCE_KIND_OBSERVATION and obs_id is not None:
+            # Scoped to observation kind: vault entity_content rows share the
+            # global obs_id space as source-kind rows, and re-upserting a
+            # memory observation must never clobber a vault file's vectors.
+            # (delete_obs stays unscoped — lifecycle retraction must remove
+            # every representation of the retracted id.)
             old_ids = [
                 r[0]
                 for r in conn.execute(
-                    "SELECT vec_rowid FROM chunks WHERE source_uri=?",
-                    (source_uri,),
+                    "SELECT vec_rowid FROM chunks "
+                    "WHERE obs_id=? AND source_kind='observation'",
+                    (obs_id,),
                 )
             ]
             conn.executemany(
                 "DELETE FROM vec_chunks WHERE rowid=?",
                 [(vid,) for vid in old_ids],
             )
-            conn.execute("DELETE FROM chunks WHERE source_uri=?", (source_uri,))
+            conn.execute(
+                "DELETE FROM chunks WHERE obs_id=? AND source_kind='observation'",
+                (obs_id,),
+            )
+        else:
+            old_ids = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT vec_rowid FROM chunks "
+                    "WHERE source_kind=? AND source_uri=?",
+                    (source_kind, source_uri),
+                )
+            ]
+            conn.executemany(
+                "DELETE FROM vec_chunks WHERE rowid=?",
+                [(vid,) for vid in old_ids],
+            )
+            conn.execute(
+                "DELETE FROM chunks WHERE source_kind=? AND source_uri=?",
+                (source_kind, source_uri),
+            )
         for i, (text, vec) in enumerate(zip(chunks, vectors)):
             cur = conn.execute(
-                "INSERT INTO vec_chunks(source_uri, obs_id, chunk_index,"
-                " embedding) VALUES (?, ?, ?, ?)",
+                "INSERT INTO vec_chunks(source_uri, source_kind, obs_id,"
+                " chunk_index, embedding) VALUES (?, ?, ?, ?, ?)",
                 (
                     source_uri,
+                    source_kind,
                     obs_id,
                     i,
                     sqlite_vec.serialize_float32(vec),
                 ),
             )
             conn.execute(
-                "INSERT INTO chunks(source_uri, obs_id, chunk_index, text,"
-                " vec_rowid) VALUES (?, ?, ?, ?, ?)",
-                (source_uri, obs_id, i, text, cur.lastrowid),
+                "INSERT INTO chunks(source_uri, source_kind, obs_id,"
+                " chunk_index, text, vec_rowid) VALUES (?, ?, ?, ?, ?, ?)",
+                (source_uri, source_kind, obs_id, i, text, cur.lastrowid),
             )
 
     def _write_batch_sync(
         self,
-        batch: list[tuple[list[str], list[list[float]], int | None, str | None]],
+        batch: list[tuple[list[str], list[list[float]], int | None, str, str]],
     ) -> None:
         first_dim = len(batch[0][1][0])
-        for _chunks, vectors, _obs_id, _source_uri in batch:
+        for _chunks, vectors, _obs_id, _source_uri, _kind in batch:
             if any(len(vector) != first_dim for vector in vectors):
                 raise VectorDimMismatchError("inconsistent vector dims within batch")
         with self._lock, self._connection() as conn:
             try:
                 self._ensure_schema(conn, first_dim)
-                for chunks, vectors, obs_id, source_uri in batch:
-                    self._replace_source_rows(conn, chunks, vectors, obs_id, source_uri)
+                for chunks, vectors, obs_id, source_uri, source_kind in batch:
+                    self._replace_source_rows(
+                        conn, chunks, vectors, obs_id, source_uri, source_kind
+                    )
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -352,9 +481,10 @@ class SqliteVecManager:
         chunks: list[str],
         vectors: list[list[float]],
         obs_id: int | None,
-        source_uri: str | None,
+        source_uri: str,
+        source_kind: str,
     ) -> None:
-        self._write_batch_sync([(chunks, vectors, obs_id, source_uri)])
+        self._write_batch_sync([(chunks, vectors, obs_id, source_uri, source_kind)])
 
     # ── Public API (mirrors ChromaManager) ───────────────────────────────────
 
@@ -362,19 +492,27 @@ class SqliteVecManager:
         self,
         chunks: list[str],
         *,
-        obs_id: int | None = None,
+        obs_id: int,
         source_uri: str | None = None,
+        source_kind: str,
     ) -> None:
-        """Embed and store text chunks keyed by ``(source_uri, chunk_index)``.
+        """Embed and store text chunks for one observation or source document.
 
-        Re-upserting a source replaces its previous rows atomically.
-        Raises :class:`VectorDimMismatchError` (a ValueError) when the store
-        was created with a different embedding dimension; other failures are
-        logged and swallowed for graceful degradation.
+        ``source_kind`` is caller-declared, never inferred. Re-upserting an
+        observation replaces its observation-kind rows by obs_id; re-upserting
+        a source replaces its rows by ``(source_kind, source_uri)`` — both
+        atomically. Contract validation errors are programmer errors and
+        propagate; raises :class:`VectorDimMismatchError` (a ValueError) when
+        the store was created with a different embedding dimension; other
+        failures are logged and swallowed for graceful degradation.
         """
         if not self.available or not chunks:
             return
         assert self._embed_fn is not None
+        # Contract validation happens before the degradation guard: a missing
+        # or namespace-violating write key is a programmer error, not a
+        # transient backend failure, and must propagate loudly.
+        canonical_uri = validate_vector_write(obs_id, source_uri, source_kind)
         try:
             embed_documents = getattr(self._embed_fn, "embed_documents", None)
             if callable(embed_documents):
@@ -391,7 +529,12 @@ class SqliteVecManager:
             else:
                 vectors = await asyncio.to_thread(self._embed_fn, list(chunks))
             await asyncio.to_thread(
-                self._write_sync, list(chunks), vectors, obs_id, source_uri
+                self._write_sync,
+                list(chunks),
+                vectors,
+                obs_id,
+                canonical_uri,
+                source_kind,
             )
         except VectorDimMismatchError:
             raise
@@ -399,7 +542,7 @@ class SqliteVecManager:
             log.warning(
                 "sqlite_vec_upsert_failed",
                 obs_id=obs_id,
-                source_uri=source_uri,
+                source_uri=canonical_uri,
                 error=str(exc),
             )
 
@@ -425,7 +568,7 @@ class SqliteVecManager:
     async def _embed_contextual_batches(
         self,
         embed_documents: Callable[[list[list[str]]], list[list[list[float]]]],
-        spans: list[tuple[int, int, int | None, str | None]],
+        spans: list[tuple[int, int, int | None, str, str]],
         flat: list[str],
     ) -> list[list[float] | None]:
         """Contextual embedding path: chunks grouped per document.
@@ -442,7 +585,7 @@ class SqliteVecManager:
         groups: list[list[int]] = []
         cur: list[int] = []
         cur_chunks = 0
-        for idx, (start, end, _obs_id, _source_uri) in enumerate(spans):
+        for idx, (start, end, _obs_id, _source_uri, _kind) in enumerate(spans):
             n = end - start
             if cur and cur_chunks + n > 64:
                 groups.append(cur)
@@ -475,12 +618,12 @@ class SqliteVecManager:
         return vectors
 
     async def upsert_many(
-        self, items: list[tuple[list[str], int | None, str | None]]
+        self, items: list[tuple[list[str], int | None, str | None, str]]
     ) -> None:
         """Bulk variant of ``upsert_chunks`` for vault-scale ingestion.
 
-        ``items`` are ``(chunks, obs_id, source_uri)`` triples, one per source
-        document. Standard embedders receive the flattened chunk list in
+        ``items`` are ``(chunks, obs_id, source_uri, source_kind)`` tuples,
+        one per source document; kind is caller-declared, never inferred. Standard embedders receive the flattened chunk list in
         batches so bulk indexing amortizes model forward-pass setup instead of
         paying per-file call overhead; embedders exposing the optional
         ``embed_documents`` capability instead receive chunks grouped per
@@ -491,13 +634,17 @@ class SqliteVecManager:
             return
         assert self._embed_fn is not None
         flat: list[str] = []
-        spans: list[tuple[int, int, int | None, str | None]] = []
-        for chunks, obs_id, source_uri in items:
+        spans: list[tuple[int, int, int | None, str, str]] = []
+        for chunks, obs_id, source_uri, source_kind in items:
             if not chunks:
                 continue
+            # Same contract as upsert_chunks: invalid write keys are
+            # programmer errors and propagate rather than silently dropping
+            # the document.
+            canonical_uri = validate_vector_write(obs_id, source_uri, source_kind)
             start = len(flat)
             flat.extend(chunks)
-            spans.append((start, len(flat), obs_id, source_uri))
+            spans.append((start, len(flat), obs_id, canonical_uri, source_kind))
         if not flat:
             return
         embed_documents = getattr(self._embed_fn, "embed_documents", None)
@@ -508,10 +655,10 @@ class SqliteVecManager:
         n_failed = sum(1 for v in vectors if v is None)
         if n_failed:
             log.warning("sqlite_vec_embed_partial", dropped=n_failed, total=len(flat))
-        ready_batch: list[
-            tuple[list[str], list[list[float]], int | None, str | None]
-        ] = []
-        for start, end, obs_id, source_uri in spans:
+        ready_batch: list[tuple[list[str], list[list[float]], int | None, str, str]] = (
+            []
+        )
+        for start, end, obs_id, source_uri, source_kind in spans:
             sub = vectors[start:end]
             if not sub or any(v is None for v in sub):
                 continue  # span touched a failed batch — skip, don't write
@@ -521,6 +668,7 @@ class SqliteVecManager:
                     [v for v in sub if v is not None],
                     obs_id,
                     source_uri,
+                    source_kind,
                 )
             )
         if not ready_batch:
@@ -625,32 +773,101 @@ class SqliteVecManager:
                 return False
             return conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is not None
 
+    async def has_any_source_vectors(self) -> bool:
+        """Whether any source-document (non-observation) chunks exist."""
+        if not self.available:
+            return False
+        try:
+            return await asyncio.to_thread(self._has_any_source_vectors_sync)
+        except Exception as exc:
+            log.warning("sqlite_vec_probe_failed", error=str(exc))
+            return False
+
+    def _has_any_source_vectors_sync(self) -> bool:
+        with self._lock, self._connection() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'"
+            ).fetchone()
+            if not exists:
+                return False
+            return (
+                conn.execute(
+                    "SELECT 1 FROM chunks WHERE source_kind='source' LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+
+    async def indexed_observation_ids(self) -> set[int]:
+        """Observation ids currently present as observation-kind vector rows.
+
+        Fails toward rebuild: probe failure reports an empty set so
+        reconciliation rewrites rather than skips repair.
+        """
+        if not self.available:
+            return set()
+        try:
+            return await asyncio.to_thread(self._indexed_observation_ids_sync)
+        except Exception as exc:
+            log.warning("sqlite_vec_probe_failed", error=str(exc))
+            return set()
+
+    def _indexed_observation_ids_sync(self) -> set[int]:
+        with self._lock, self._connection() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'"
+            ).fetchone()
+            if not exists:
+                return set()
+            return {
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT obs_id FROM chunks "
+                    "WHERE source_kind='observation' AND obs_id IS NOT NULL"
+                )
+            }
+
     async def delete_by_source(self, source_uri: str) -> None:
-        """Remove all vectors + chunk rows whose source_uri matches."""
-        await self._delete_sync("source_uri", source_uri)
+        """Remove source-document vectors + chunk rows whose source_uri matches.
+
+        Scoped to ``source_kind='source'``: vault-controlled entity names can
+        never delete memory-owned observation rows, even if a legacy or
+        adversarial entity name resembles the internal observation namespace.
+        """
+        await self._delete_sync("source", source_uri)
 
     async def delete_obs(self, obs_id: int) -> None:
-        """Remove all vectors + chunk rows whose obs_id matches."""
-        await self._delete_sync("obs_id", obs_id)
+        """Remove all vectors + chunk rows whose obs_id matches.
 
-    async def _delete_sync(self, column: str, value: Any) -> None:
+        Deliberately unqualified by kind: obs ids are globally unique in the
+        authoritative database, and lifecycle retraction must cover both the
+        observation and any vault/entity representation of the same id.
+        """
+        await self._delete_sync("obs", obs_id)
+
+    async def _delete_sync(self, scope: str, value: Any) -> None:
         if not self.available:
             return
         try:
-            await asyncio.to_thread(self._delete_impl, column, value)
+            await asyncio.to_thread(self._delete_impl, scope, value)
         except Exception as exc:
-            log.warning("sqlite_vec_delete_failed", column=column, error=str(exc))
+            log.warning("sqlite_vec_delete_failed", scope=scope, error=str(exc))
 
-    def _delete_impl(self, column: str, value: Any) -> None:
+    def _delete_impl(self, scope: str, value: Any) -> None:
+        if scope == "obs":
+            where = "obs_id=?"
+            params: tuple[Any, ...] = (value,)
+        else:
+            where = "source_kind='source' AND source_uri=?"
+            params = (value,)
         with self._lock, self._connection() as conn:
             ids = [
                 r[0]
                 for r in conn.execute(
-                    f"SELECT vec_rowid FROM chunks WHERE {column}=?", (value,)
+                    f"SELECT vec_rowid FROM chunks WHERE {where}", params
                 )
             ]
             conn.executemany(
                 "DELETE FROM vec_chunks WHERE rowid=?", [(vid,) for vid in ids]
             )
-            conn.execute(f"DELETE FROM chunks WHERE {column}=?", (value,))
+            conn.execute(f"DELETE FROM chunks WHERE {where}", params)
             conn.commit()

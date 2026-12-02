@@ -20,6 +20,11 @@ from supermem.config import (
     embedding_model_from_env,
     embedding_provider_from_env,
 )
+from supermem.core.vector_store import (
+    VECTOR_SOURCE_KIND_OBSERVATION,
+    VECTOR_SOURCE_KIND_SOURCE,
+    validate_vector_write,
+)
 from supermem.logging import get_logger
 from supermem.storage.embedding import (
     format_identity,
@@ -176,27 +181,31 @@ class ChromaManager:
         self,
         chunks: list[str],
         *,
-        obs_id: int | None = None,
+        obs_id: int,
         source_uri: str | None = None,
+        source_kind: str,
     ) -> None:
-        """Store text chunks, tagged with an optional observation ID / source URI.
+        """Store text chunks with caller-declared kind namespacing.
 
-        Each chunk carries ``{"chunk_index": n}`` plus ``source_uri`` and/or
-        ``obs_id`` when provided, so results can be mapped back to a source
-        and cleaned up on deletion via :meth:`delete_by_source`.
+        IDs embed the canonical write key, so vault-controlled source names
+        can never overwrite memory-owned observation rows at the ID level.
+        NOTE: this deprecated compatibility backend does not migrate existing
+        collections; pre-v2 Chroma caches should be deleted and reindexed.
         """
         if not self.available or not chunks:
             return
+        canonical_uri = validate_vector_write(obs_id, source_uri, source_kind)
         try:
             ids: list[str] = []
             metadatas: list[dict[str, Any]] = []
             for i, chunk in enumerate(chunks):
-                meta: dict[str, Any] = {"chunk_index": i}
-                if source_uri is not None:
-                    meta["source_uri"] = source_uri
-                if obs_id is not None:
-                    meta["obs_id"] = obs_id
-                key = f"{source_uri or 'chunk'}_{i}"
+                meta: dict[str, Any] = {
+                    "chunk_index": i,
+                    "source_uri": canonical_uri,
+                    "source_kind": source_kind,
+                    "obs_id": obs_id,
+                }
+                key = f"{source_kind}:{canonical_uri}_{i}"
                 ids.append(key)
                 metadatas.append(meta)
             self._collection.upsert(documents=chunks, ids=ids, metadatas=metadatas)
@@ -204,12 +213,12 @@ class ChromaManager:
             log.warning(
                 "chroma_upsert_failed",
                 obs_id=obs_id,
-                source_uri=source_uri,
+                source_uri=canonical_uri,
                 error=str(exc),
             )
 
     async def upsert_many(
-        self, items: list[tuple[list[str], int | None, str | None]]
+        self, items: list[tuple[list[str], int, str | None, str]]
     ) -> None:
         """Bulk ingest as per-item ``upsert_chunks`` calls.
 
@@ -218,8 +227,13 @@ class ChromaManager:
         ``upsert_chunks`` isolates and logs its own errors, so one failing
         item never discards the rest of the batch.
         """
-        for chunks, obs_id, source_uri in items:
-            await self.upsert_chunks(chunks, obs_id=obs_id, source_uri=source_uri)
+        for chunks, obs_id, source_uri, source_kind in items:
+            await self.upsert_chunks(
+                chunks,
+                obs_id=obs_id,
+                source_uri=source_uri,
+                source_kind=source_kind,
+            )
 
     async def search(self, query: str, limit: int = 10) -> list[tuple[int, float]]:
         """Semantic search. Returns ``(obs_id, distance)`` ranked by relevance.
@@ -267,12 +281,57 @@ class ChromaManager:
             log.warning("chroma_vector_probe_failed", error=str(exc))
             return False
 
+    async def has_any_source_vectors(self) -> bool:
+        """Whether any source-document chunks exist (kind-aware post-v2).
+
+        Legacy pre-v2 rows carry no kind metadata; count them as source rows
+        so the vault force-reindex probe still fires for unmigrated caches.
+        """
+        if not self.available:
+            return False
+        try:
+            got = self._collection.get(include=["metadatas"], limit=1)
+            return bool(got and got.get("ids"))
+        except Exception as exc:
+            log.warning("chroma_vector_probe_failed", error=str(exc))
+            return False
+
+    async def indexed_observation_ids(self) -> set[int]:
+        """Observation ids present as observation-kind rows (best effort)."""
+        if not self.available:
+            return set()
+        try:
+            got = self._collection.get(
+                where={"source_kind": VECTOR_SOURCE_KIND_OBSERVATION},
+                include=["metadatas"],
+            )
+            out: set[int] = set()
+            for meta in got.get("metadatas", []) or []:
+                oid = meta.get("obs_id")
+                if oid is not None:
+                    out.add(int(oid))
+            return out
+        except Exception as exc:
+            log.warning("chroma_vector_probe_failed", error=str(exc))
+            return set()
+
     async def delete_by_source(self, source_uri: str) -> None:
-        """Remove all vectors whose metadata ``source_uri`` matches."""
+        """Remove source-kind vectors whose metadata ``source_uri`` matches.
+
+        Scoped to ``source_kind='source'`` so vault-controlled entity names
+        can never delete memory-owned observation rows.
+        """
         if not self.available:
             return
         try:
-            self._collection.delete(where={"source_uri": source_uri})
+            self._collection.delete(
+                where={
+                    "$and": [
+                        {"source_uri": source_uri},
+                        {"source_kind": VECTOR_SOURCE_KIND_SOURCE},
+                    ]
+                }
+            )
         except Exception as exc:
             log.warning(
                 "chroma_delete_by_source_failed", source_uri=source_uri, error=str(exc)

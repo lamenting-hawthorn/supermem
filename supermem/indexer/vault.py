@@ -16,15 +16,26 @@ from supermem.config import SUPERMEM_MAX_OBS_CHARS, SUPERMEM_VAULT_PATH
 from supermem.errors import VaultIndexError
 from supermem.logging import get_logger
 from supermem.privacy import PrivacyFilter
-from supermem.core.vector_store import VectorStore
+from supermem.core.vector_store import VECTOR_SOURCE_KIND_SOURCE
 
 if TYPE_CHECKING:
     from supermem.core.graph_store import GraphStore
+    from supermem.core.vector_store import VectorStore
     from supermem.storage.database import DatabaseManager
 
 log = get_logger(__name__)
 
 _WIKILINK_RE = re.compile(r"\[\[([^\[\]|#]+?)(?:[|#][^\[\]]*)?\]\]")
+
+# Reserved internal vector namespaces: leading-slash (canonical observation
+# keys) or URI-scheme-shaped names. After the as_posix root fix these are
+# structurally impossible from real vault paths, so this validation is an
+# assertion-level guard against direct API misuse, not user-facing rejection.
+_RESERVED_ENTITY_NAME_RE = re.compile(r"^(?:/|[A-Za-z][A-Za-z0-9+.-]*://)")
+
+
+def is_reserved_entity_name(name: str) -> bool:
+    return _RESERVED_ENTITY_NAME_RE.match(name) is not None
 
 
 class VaultIndexer:
@@ -94,7 +105,7 @@ class VaultIndexer:
         if self._vector is None or not self._vector.available:
             return False
         try:
-            return not await self._vector.has_any_vectors()
+            return not await self._vector.has_any_source_vectors()
         except Exception as exc:
             # An unreadable cache cannot vouch for completeness; fail toward
             # rebuilding. Vector ingestion itself remains best-effort below.
@@ -112,6 +123,16 @@ class VaultIndexer:
         except OSError:
             mtime = 0.0
         entity_name = self._path_to_entity_name(path)
+        if is_reserved_entity_name(entity_name):
+            log.warning(
+                "vault_reserved_entity_skipped",
+                entity=entity_name,
+                path=str(path),
+            )
+            raise VaultIndexError(
+                f"entity name {entity_name!r} collides with the reserved "
+                "internal vector namespace; rename the file"
+            )
         last_indexed = await self._db.get_entity_last_indexed(entity_name)
         if not force and last_indexed is not None and mtime <= last_indexed:
             return None
@@ -178,10 +199,19 @@ class VaultIndexer:
         await self._remove_entity_metadata(name)
 
         if self._vector is not None and self._vector.available:
-            try:
-                await self._vector.delete_by_source(name)
-            except Exception as exc:
-                log.warning("vault_delete_vector_failed", entity=name, error=str(exc))
+            if is_reserved_entity_name(name):
+                # Fail closed: a reserved name cannot be a legitimately indexed
+                # vault entity post-validation, so its vector rows are either
+                # memory-owned observation rows or pre-fix ambiguous rows —
+                # never delete them through the vault path.
+                log.warning("vault_reserved_entity_vector_delete_skipped", entity=name)
+            else:
+                try:
+                    await self._vector.delete_by_source(name)
+                except Exception as exc:
+                    log.warning(
+                        "vault_delete_vector_failed", entity=name, error=str(exc)
+                    )
 
     async def index_file_list(self, paths: list[Path]) -> None:
         """Batch index a list of paths (instance async method for connectors)."""
@@ -226,7 +256,7 @@ class VaultIndexer:
         the rest of the batch — that isolation is owned by the backend."""
         if self._vector is None or not self._vector.available or not jobs:
             return
-        items: list[tuple[list[str], int | None, str | None]] = []
+        items: list[tuple[list[str], int | None, str | None, str]] = []
         for entity_name, clean_content, obs_id in jobs:
             try:
                 chunks = self._chunk_text(clean_content)
@@ -236,7 +266,25 @@ class VaultIndexer:
                 )
                 continue
             if chunks:
-                items.append(([c["text"] for c in chunks], obs_id, entity_name))
+                items.append(
+                    (
+                        [c["text"] for c in chunks],
+                        obs_id,
+                        entity_name,
+                        VECTOR_SOURCE_KIND_SOURCE,
+                    )
+                )
+            else:
+                # A note edited down to zero indexable chunks must not keep
+                # its previous revision's vectors in the cache.
+                try:
+                    await self._vector.delete_by_source(entity_name)
+                except Exception as exc:
+                    log.warning(
+                        "vault_vector_empty_cleanup_failed",
+                        entity=entity_name,
+                        error=str(exc),
+                    )
         if items:
             await self._vector.upsert_many(items)
 
@@ -248,11 +296,22 @@ class VaultIndexer:
             return
         try:
             chunks = self._chunk_text(clean_content)
+            if not chunks:
+                try:
+                    await self._vector.delete_by_source(entity_name)
+                except Exception as exc:
+                    log.warning(
+                        "vault_vector_empty_cleanup_failed",
+                        entity=entity_name,
+                        error=str(exc),
+                    )
+                return
             if chunks:
                 await self._vector.upsert_chunks(
                     chunks=[c["text"] for c in chunks],
                     source_uri=entity_name,
                     obs_id=obs_id,
+                    source_kind=VECTOR_SOURCE_KIND_SOURCE,
                 )
         except Exception as exc:
             log.warning(
@@ -454,7 +513,13 @@ class VaultIndexer:
     def _path_to_entity_name(self, path: Path) -> str:
         try:
             rel = path.relative_to(self._vault)
-            return str(rel.with_suffix("")).replace("\\", "/")
+            # as_posix() is the correct cross-platform normalization: on
+            # Windows it converts real path separators to '/'; on POSIX a
+            # backslash is an ordinary filename character and is preserved.
+            # A relative vault path therefore cannot produce a leading '/'
+            # or '//' — the reserved internal namespaces are unrepresentable
+            # without rejecting any user files.
+            return rel.with_suffix("").as_posix()
         except ValueError:
             return path.stem
 

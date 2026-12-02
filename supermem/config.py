@@ -195,6 +195,24 @@ def vector_max_distance_from_env() -> float | None:
 
 SUPERMEM_VECTOR_MAX_DISTANCE: float | None = vector_max_distance_from_env()
 
+
+def canonicalize_storage_path(path: "str | Path") -> Path:
+    """Expand ``~``, anchor relative paths at the current cwd, resolve aliases.
+
+    Applied when a path is captured by a constructor or used by an operation —
+    never frozen at config import time — so tests and embedding applications
+    retain their monkeypatch seams while literal-tilde and relative spellings
+    can no longer split one logical database into divergent physical files.
+    Relative configured paths are interpreted against the process working
+    directory at open time and then frozen inside that manager instance;
+    absolute paths are recommended for daemons.
+    """
+    p = Path(path).expanduser()
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    return p.resolve(strict=False)
+
+
 # Path of the sqlite-vec store (default: vectors.db beside the main DB). This
 # derived cache is rebuildable and is not required in authoritative backups.
 SUPERMEM_VECTORS_PATH: Path = Path(

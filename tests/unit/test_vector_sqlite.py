@@ -125,9 +125,14 @@ async def test_generous_floor_admits_weak_but_real_hit_dropped_by_035(
     )
     mgr.init()
     await mgr.upsert_chunks(
-        ["weakly related camera memory"], obs_id=1, source_uri="weak.md"
+        ["weakly related camera memory"],
+        obs_id=1,
+        source_uri="weak.md",
+        source_kind="source",
     )
-    await mgr.upsert_chunks(["orthogonal noise"], obs_id=2, source_uri="noise.md")
+    await mgr.upsert_chunks(
+        ["orthogonal noise"], obs_id=2, source_uri="noise.md", source_kind="source"
+    )
 
     hits = await mgr.search("recall probe", limit=5, max_distance=0.35)
     assert hits == []
@@ -264,8 +269,12 @@ async def test_upsert_search_roundtrip_and_ordering(
     mgr.init()
     assert mgr.available
 
-    await mgr.upsert_chunks(["camera"], obs_id=7, source_uri="a.md")
-    await mgr.upsert_chunks(["tokyo trip"], obs_id=8, source_uri="b.md")
+    await mgr.upsert_chunks(
+        ["camera"], obs_id=7, source_uri="a.md", source_kind="source"
+    )
+    await mgr.upsert_chunks(
+        ["tokyo trip"], obs_id=8, source_uri="b.md", source_kind="source"
+    )
 
     results = await mgr.search("camera", limit=5)
     assert [oid for oid, _ in results][0] == 7
@@ -281,7 +290,9 @@ async def test_search_dedupes_obs_ids_best_chunk_wins(
 ) -> None:
     mgr = make_manager(tmp_path / "vectors.db")
     mgr.init()
-    await mgr.upsert_chunks(["camera", "tokyo trip"], obs_id=42, source_uri="mixed.md")
+    await mgr.upsert_chunks(
+        ["camera", "tokyo trip"], obs_id=42, source_uri="mixed.md", source_kind="source"
+    )
     results = await mgr.search("camera", limit=10)
     assert [oid for oid, _ in results].count(42) == 1
     assert results[0] == (42, pytest.approx(0.0, abs=1e-5))
@@ -298,8 +309,12 @@ async def test_search_respects_distance_floor(
     """
     mgr = make_manager(tmp_path / "vectors.db")
     mgr.init()
-    await mgr.upsert_chunks(["camera"], obs_id=1, source_uri="a.md")
-    await mgr.upsert_chunks(["tokyo trip"], obs_id=2, source_uri="b.md")
+    await mgr.upsert_chunks(
+        ["camera"], obs_id=1, source_uri="a.md", source_kind="source"
+    )
+    await mgr.upsert_chunks(
+        ["tokyo trip"], obs_id=2, source_uri="b.md", source_kind="source"
+    )
 
     # Per-call override: floor at 0.5 drops the orthogonal doc.
     hits = await mgr.search("camera", limit=5, max_distance=0.5)
@@ -327,8 +342,12 @@ async def test_distance_ordering_across_sources(
     monkeypatch.setattr(vector_sqlite_mod, "SUPERMEM_VECTOR_MAX_DISTANCE", None)
     mgr = make_manager(tmp_path / "vectors.db")
     mgr.init()
-    await mgr.upsert_chunks(["tokyo"], obs_id=1, source_uri="j.md")
-    await mgr.upsert_chunks(["sony camera"], obs_id=2, source_uri="c.md")
+    await mgr.upsert_chunks(
+        ["tokyo"], obs_id=1, source_uri="j.md", source_kind="source"
+    )
+    await mgr.upsert_chunks(
+        ["sony camera"], obs_id=2, source_uri="c.md", source_kind="source"
+    )
     results = await mgr.search("camera", limit=2)
     # Exact-match source first; orthogonal second with distance ~1.
     assert [oid for oid, _ in results] == [2, 1]
@@ -345,10 +364,12 @@ async def test_reupsert_replaces_previous_source_rows(
     db = tmp_path / "vectors.db"
     mgr = make_manager(db)
     mgr.init()
-    await mgr.upsert_chunks(["one two", "three four"], obs_id=5, source_uri="a.md")
+    await mgr.upsert_chunks(
+        ["one two", "three four"], obs_id=5, source_uri="a.md", source_kind="source"
+    )
     assert len(raw_rows(db, "SELECT id FROM chunks WHERE source_uri='a.md'")) == 2
 
-    await mgr.upsert_chunks(["five"], obs_id=5, source_uri="a.md")
+    await mgr.upsert_chunks(["five"], obs_id=5, source_uri="a.md", source_kind="source")
     rows = raw_rows(db, "SELECT text FROM chunks WHERE source_uri='a.md'")
     assert rows == [("five",)]
     # Vec side replaced too: only one live vector remains for the source.
@@ -365,8 +386,12 @@ async def test_delete_by_source_clears_both_tables(
     db = tmp_path / "vectors.db"
     mgr = make_manager(db)
     mgr.init()
-    await mgr.upsert_chunks(["camera"], obs_id=7, source_uri="a.md")
-    await mgr.upsert_chunks(["tokyo"], obs_id=8, source_uri="b.md")
+    await mgr.upsert_chunks(
+        ["camera"], obs_id=7, source_uri="a.md", source_kind="source"
+    )
+    await mgr.upsert_chunks(
+        ["tokyo"], obs_id=8, source_uri="b.md", source_kind="source"
+    )
 
     await mgr.delete_by_source("a.md")
     assert raw_rows(db, "SELECT id FROM chunks WHERE source_uri='a.md'") == []
@@ -380,7 +405,9 @@ async def test_delete_by_source_clears_both_tables(
 async def test_delete_obs(enabled: None, tmp_path: Path) -> None:
     mgr = make_manager(tmp_path / "vectors.db")
     mgr.init()
-    await mgr.upsert_chunks(["camera"], obs_id=7, source_uri="a.md")
+    await mgr.upsert_chunks(
+        ["camera"], obs_id=7, source_uri="a.md", source_kind="source"
+    )
     await mgr.delete_obs(7)
     assert await mgr.search("camera", limit=5) == []
 
@@ -395,7 +422,9 @@ async def test_identity_persists_across_reopen(enabled: None, tmp_path: Path) ->
     first.init()
     # Active identity carries no dim until first write persists it.
     assert "dim" not in first.embedding_identity()
-    await first.upsert_chunks(["camera"], obs_id=1, source_uri="a.md")
+    await first.upsert_chunks(
+        ["camera"], obs_id=1, source_uri="a.md", source_kind="source"
+    )
     stored = first.embedding_identity()
     assert stored == {**IDENTITY, "dim": DIM}
 
@@ -410,12 +439,16 @@ async def test_mismatched_dim_rejected(enabled: None, tmp_path: Path) -> None:
     db = tmp_path / "vectors.db"
     mgr = make_manager(db)
     mgr.init()
-    await mgr.upsert_chunks(["camera"], obs_id=1, source_uri="a.md")
+    await mgr.upsert_chunks(
+        ["camera"], obs_id=1, source_uri="a.md", source_kind="source"
+    )
 
     other = make_manager(db, dim=8)
     other.init()
     with pytest.raises(VectorDimMismatchError):
-        await other.upsert_chunks(["camera"], obs_id=9, source_uri="c.md")
+        await other.upsert_chunks(
+            ["camera"], obs_id=9, source_uri="c.md", source_kind="source"
+        )
 
 
 def test_init_reads_stored_identity_before_writes(
@@ -424,7 +457,7 @@ def test_init_reads_stored_identity_before_writes(
     db = tmp_path / "vectors.db"
     first = make_manager(db)
     first.init()
-    first._write_sync(["camera"], [FakeEmbedder()(["x"])[0]], 1, "a.md")
+    first._write_sync(["camera"], [FakeEmbedder()(["x"])[0]], 1, "a.md", "source")
 
     second = make_manager(db)
     second.init()
@@ -448,7 +481,9 @@ async def test_upsert_many_uses_one_write_connection_and_replaces_sources(
     db = tmp_path / "vectors.db"
     mgr = make_manager(db)
     mgr.init()
-    await mgr.upsert_chunks(["camera old"], obs_id=1, source_uri="replace.md")
+    await mgr.upsert_chunks(
+        ["camera old"], obs_id=1, source_uri="replace.md", source_kind="source"
+    )
 
     connections = 0
     original_new_connection = mgr._new_connection
@@ -461,11 +496,11 @@ async def test_upsert_many_uses_one_write_connection_and_replaces_sources(
     monkeypatch.setattr(mgr, "_new_connection", counted_new_connection)
     await mgr.upsert_many(
         [
-            (["camera replacement"], 1, "replace.md"),
-            (["sony"], 2, "sony.md"),
-            (["trip"], 3, "trip.md"),
-            (["tokyo"], 4, "tokyo.md"),
-            (["camera sony"], 5, "camera-sony.md"),
+            (["camera replacement"], 1, "replace.md", "source"),
+            (["sony"], 2, "sony.md", "source"),
+            (["trip"], 3, "trip.md", "source"),
+            (["tokyo"], 4, "tokyo.md", "source"),
+            (["camera sony"], 5, "camera-sony.md", "source"),
         ]
     )
 
@@ -498,8 +533,8 @@ async def test_upsert_many_raises_on_inconsistent_vector_dimensions(
     with pytest.raises(VectorDimMismatchError):
         await mgr.upsert_many(
             [
-                (["camera"], 1, "good.md"),
-                (["bad vector"], 2, "bad.md"),
+                (["camera"], 1, "good.md", "source"),
+                (["bad vector"], 2, "bad.md", "source"),
             ]
         )
 
@@ -546,8 +581,8 @@ async def test_contextual_embedder_receives_document_grouped_chunks(
     mgr.init()
     await mgr.upsert_many(
         [
-            (["camera one", "sony two"], 1, "a.md"),
-            (["tokyo trip"], 2, "b.md"),
+            (["camera one", "sony two"], 1, "a.md", "source"),
+            (["tokyo trip"], 2, "b.md", "source"),
         ]
     )
     # One batch (3 chunks ≤ 64); chunks grouped per document in item order,
@@ -582,8 +617,8 @@ async def test_standard_embedder_flattened_calls_byte_identical(
     # Small batch: one flat call with the exact concatenation in item order.
     await mgr.upsert_many(
         [
-            (["camera one", "sony two"], 1, "a.md"),
-            (["tokyo trip"], 2, "b.md"),
+            (["camera one", "sony two"], 1, "a.md", "source"),
+            (["tokyo trip"], 2, "b.md", "source"),
         ]
     )
     assert emb.flat_calls == [["camera one", "sony two", "tokyo trip"]]
@@ -592,12 +627,12 @@ async def test_standard_embedder_flattened_calls_byte_identical(
     # 64 + 64 + 2 with window-exact contents; chunk boundaries ignore items.
     emb.flat_calls.clear()
     big_items = [
-        ([f"camera c{i}" for i in range(50)], 10, "f1.md"),
-        ([f"sony c{i}" for i in range(50)], 11, "f2.md"),
-        ([f"trip c{i}" for i in range(30)], 12, "f3.md"),
+        ([f"camera c{i}" for i in range(50)], 10, "f1.md", "source"),
+        ([f"sony c{i}" for i in range(50)], 11, "f2.md", "source"),
+        ([f"trip c{i}" for i in range(30)], 12, "f3.md", "source"),
     ]
     await mgr.upsert_many(big_items)
-    expected_flat = [c for chunks, _o, _s in big_items for c in chunks]
+    expected_flat = [c for chunks, _o, _s, _k in big_items for c in chunks]
     assert len(emb.flat_calls) == 3
     assert emb.flat_calls[0] == expected_flat[:64]
     assert emb.flat_calls[1] == expected_flat[64:128]
@@ -606,7 +641,9 @@ async def test_standard_embedder_flattened_calls_byte_identical(
 
     # upsert_chunks likewise unchanged: a single flat call with list(chunks).
     emb.flat_calls.clear()
-    await mgr.upsert_chunks(["x1", "x2"], obs_id=99, source_uri="x.md")
+    await mgr.upsert_chunks(
+        ["x1", "x2"], obs_id=99, source_uri="x.md", source_kind="source"
+    )
     assert emb.flat_calls == [["x1", "x2"]]
 
 
@@ -621,9 +658,9 @@ async def test_contextual_batching_never_splits_documents(
     doc_over = [f"sony o{i}" for i in range(70)]  # over-large single document
     await mgr.upsert_many(
         [
-            (doc_full, 1, "full.md"),
-            (["tokyo tail"], 2, "tail.md"),
-            (doc_over, 3, "over.md"),
+            (doc_full, 1, "full.md", "source"),
+            (["tokyo tail"], 2, "tail.md", "source"),
+            (doc_over, 3, "over.md", "source"),
         ]
     )
     # doc_full exactly fills the 64-chunk budget, so "tokyo tail" cannot share
@@ -646,12 +683,14 @@ async def test_contextual_edge_cases_empty_single_and_skipped_items(
     assert emb.doc_calls == [] and emb.flat_calls == []
 
     # Items with empty chunk lists never reach the embedder as empty docs.
-    await mgr.upsert_many([([], 1, "empty.md"), (["camera only"], 2, "x.md")])
+    await mgr.upsert_many(
+        [([], 1, "empty.md", "source"), (["camera only"], 2, "x.md", "source")]
+    )
     assert emb.doc_calls == [[["camera only"]]]
 
     # Single document, single chunk.
     emb.doc_calls.clear()
-    await mgr.upsert_many([(["solo chunk"], 3, "solo.md")])
+    await mgr.upsert_many([(["solo chunk"], 3, "solo.md", "source")])
     assert emb.doc_calls == [[["solo chunk"]]]
     rows = raw_rows(
         tmp_path / "vectors.db", "SELECT source_uri, text FROM chunks ORDER BY id"
@@ -673,7 +712,7 @@ async def test_contextual_misaligned_shape_drops_batch_without_raising(
     emb = MisalignedEmbedder()
     mgr = make_recording_manager(tmp_path / "vectors.db", emb)
     mgr.init()
-    await mgr.upsert_many([(["camera data"], 1, "a.md")])  # must not raise
+    await mgr.upsert_many([(["camera data"], 1, "a.md", "source")])  # must not raise
     # The whole batch is dropped, so the first write never happens at all.
     assert not await mgr.has_any_vectors()
 
@@ -694,8 +733,8 @@ async def test_contextual_failed_batch_isolates_other_documents(
     # Force separate batches: first doc fills the 64-chunk budget alone.
     await mgr.upsert_many(
         [
-            ([f"camera c{i}" for i in range(64)], 1, "ok.md"),
-            (["doomed chunk"], 2, "bad.md"),
+            ([f"camera c{i}" for i in range(64)], 1, "ok.md", "source"),
+            (["doomed chunk"], 2, "bad.md", "source"),
         ]
     )
     rows = raw_rows(tmp_path / "vectors.db", "SELECT source_uri FROM chunks")
@@ -710,7 +749,9 @@ async def test_upsert_chunks_routes_single_document_through_embed_documents(
     emb = RecordingContextualEmbedder()
     mgr = make_recording_manager(tmp_path / "vectors.db", emb)
     mgr.init()
-    await mgr.upsert_chunks(["camera alpha", "sony beta"], obs_id=7, source_uri="w.md")
+    await mgr.upsert_chunks(
+        ["camera alpha", "sony beta"], obs_id=7, source_uri="w.md", source_kind="source"
+    )
     # The file-watcher/connector path encodes with the same document context
     # as bulk ingestion: one embed_documents call, flat path never invoked.
     assert emb.flat_calls == []
@@ -729,7 +770,9 @@ def test_operations_noop_when_unavailable(tmp_path: Path) -> None:
     mgr.init()
 
     async def run() -> None:
-        await mgr.upsert_chunks(["camera"], obs_id=1, source_uri="a.md")
+        await mgr.upsert_chunks(
+            ["camera"], obs_id=1, source_uri="a.md", source_kind="source"
+        )
         assert await mgr.search("camera", limit=5) == []
         await mgr.delete_by_source("a.md")
 
