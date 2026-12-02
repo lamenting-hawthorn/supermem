@@ -63,6 +63,34 @@ _SCHEMA_VERSION = "2"
 # and the cache must be invalidated rather than trusted.
 _OWNER_KEY = "owner_db"
 
+_INODE_TOKEN_PREFIX = "inode:"
+
+
+def _resolve_owner_identity(owner_db_path: Path | str | None) -> str:
+    """Uniform ownership identity across all construction surfaces.
+
+    Every surface — composition or direct construction — resolves the same
+    way, so opening one logical database through different APIs converges:
+
+    - an existing database file resolves to its physical ``inode:<dev>:<ino>``
+      token, which converges case-variant spellings on case-insensitive
+      filesystems and any hardlink spelling of one file;
+    - a not-yet-created path falls back to its canonical string form;
+    - strings already in token form pass through (tests, re-stamping);
+    - no owner at all is the explicit ``"unknown"`` sentinel, which opts out
+      of enforcement entirely (direct test/benchmark constructions).
+    """
+    if owner_db_path is None:
+        return "unknown"
+    raw = str(owner_db_path)
+    if raw.startswith(_INODE_TOKEN_PREFIX):
+        return raw
+    try:
+        st = Path(raw).stat()
+        return f"{_INODE_TOKEN_PREFIX}{st.st_dev}:{st.st_ino}"
+    except OSError:
+        return str(canonicalize_storage_path(owner_db_path))
+
 
 def _default_vectors_db_path() -> Path:
     """vectors.db lives beside the main supermem.db (single backup dir)."""
@@ -116,18 +144,7 @@ class SqliteVecManager:
         # into one absolute target here, so per-operation connections can never
         # diverge across later chdir() calls.
         self._path = canonicalize_storage_path(raw_path)
-        self._owner_identity = (
-            (
-                # Physical-identity tokens ("<dev>:<ino>") pass through verbatim;
-                # only real paths are canonicalized. Inode identity converges
-                # case-variant spellings of one database file.
-                str(owner_db_path)
-                if ":" in str(owner_db_path) and not Path(str(owner_db_path)).is_absolute()
-                else str(canonicalize_storage_path(owner_db_path))
-            )
-            if owner_db_path is not None
-            else "unknown"
-        )
+        self._owner_identity = _resolve_owner_identity(owner_db_path)
         # Construction-time resolution: explicit param wins, otherwise the
         # module-global flag (which tests patch per-module before construction).
         self._enabled = enabled if enabled is not None else SUPERMEM_VECTOR
@@ -183,18 +200,31 @@ class SqliteVecManager:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             with self._connection() as conn:
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS vec_meta("
-                    "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-                )
-                self._invalidate_legacy_cache(conn)
-                row = conn.execute(
-                    "SELECT value FROM vec_meta WHERE key=?", (_IDENTITY_KEY,)
-                ).fetchone()
-                dim_row = conn.execute(
-                    "SELECT value FROM vec_meta WHERE key=?", (_DIM_KEY,)
-                ).fetchone()
-                conn.commit()
+                # BEGIN IMMEDIATE takes the write lock up front and serializes
+                # the whole inspect/invalidate/restamp sequence against any
+                # concurrent opener (MCP+Worker first-start race). Without it
+                # the DROPs autocommit independently and an interleaved peer
+                # can recreate/write between them, leaving a permanently
+                # partial schema. Explicit BEGIN works with the sqlite3
+                # module because autocommit is off for the tx duration, so
+                # the library's implicit DML begins become no-ops.
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS vec_meta("
+                        "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                    )
+                    self._invalidate_legacy_cache(conn)
+                    row = conn.execute(
+                        "SELECT value FROM vec_meta WHERE key=?", (_IDENTITY_KEY,)
+                    ).fetchone()
+                    dim_row = conn.execute(
+                        "SELECT value FROM vec_meta WHERE key=?", (_DIM_KEY,)
+                    ).fetchone()
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
             self._stored_identity = (
                 parse_stored_identity(row[0]) if row is not None else None
             )
@@ -269,11 +299,13 @@ class SqliteVecManager:
           this database correctly.
 
         Runs only when the vector tier is enabled — a disabled inspection open
-        must never destroy a cache it cannot rebuild. sqlite serializes the
-        DROP/CREATE transaction across processes (the MCP+Worker pair opens
-        the same stores concurrently), so concurrent first-opens degrade to
-        duplicated rebuild work, never corrupted schema. Rebuild happens
-        through the vault reindex plus observation-vector reconciliation.
+        must never destroy a cache it cannot rebuild. Callers must invoke this
+        inside a ``BEGIN IMMEDIATE`` transaction (``init()`` does): the write
+        lock is held for the entire inspect/drop/restamp sequence, so
+        concurrent first-opens (the MCP+Worker pair shares the default
+        stores) serialize into redundant no-op invalidations rather than
+        interleaving into a partial schema. Rebuild happens through the vault
+        reindex plus observation-vector reconciliation.
         """
         if not self._enabled:
             return
@@ -386,10 +418,28 @@ class SqliteVecManager:
             "CREATE TABLE IF NOT EXISTS vec_meta("
             "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
-        exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_chunks'"
-        ).fetchone()
-        if exists:
+        table_rows = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name IN ('chunks', 'vec_chunks')"
+            )
+        }
+        # Self-healing invariant: the pair exists atomically or not at all.
+        # A partial pair (a crash or pre-fix concurrent-invalidation race
+        # dropped one table) can never serve correctly — chunks rows reference
+        # vec_chunks rowids — so drop the remainder and rebuild below. The
+        # cache is derived; reconciliation repopulates it.
+        if len(table_rows) == 1:
+            log.warning(
+                "sqlite_vec_partial_schema_rebuilt",
+                path=str(self._path),
+                surviving=next(iter(table_rows)),
+            )
+            conn.execute("DROP TABLE IF EXISTS vec_chunks")
+            conn.execute("DROP TABLE IF EXISTS chunks")
+            table_rows = set()
+        if table_rows:
             if self._stored_dim is not None and self._stored_dim != dim:
                 raise VectorDimMismatchError(
                     f"vector store at {self._path} has dim={self._stored_dim}, "
@@ -513,11 +563,18 @@ class SqliteVecManager:
                 raise VectorDimMismatchError("inconsistent vector dims within batch")
         with self._lock, self._connection() as conn:
             try:
+                # BEGIN IMMEDIATE serializes this write against invalidation
+                # (also BEGIN IMMEDIATE): the owner re-check and the writes it
+                # guards are one atomic unit — a takeover either completed
+                # before this transaction began (visible to the check) or
+                # waits for it to commit.
+                conn.execute("BEGIN IMMEDIATE")
                 if not self._owner_matches(conn):
                     log.warning(
                         "sqlite_vec_write_refused_foreign_cache",
                         path=str(self._path),
                     )
+                    conn.rollback()
                     return
                 self._ensure_schema(conn, first_dim)
                 self._restamp_identity(conn)
@@ -782,6 +839,17 @@ class SqliteVecManager:
             ).fetchone()
             if not exists:
                 return []
+            # Reads enforce the same ownership boundary as writes: a stale
+            # pre-takeover manager must not resolve foreign vector rows into
+            # its own database's numeric observation ids — that is the
+            # cross-database contamination class ownership exists to prevent.
+            # Fail closed as degraded (FTS-only) recall.
+            if not self._owner_matches(conn):
+                log.warning(
+                    "sqlite_vec_search_refused_foreign_cache",
+                    path=str(self._path),
+                )
+                return []
             rows = conn.execute(
                 "SELECT c.obs_id, vec_distance_cosine(v.embedding, ?) AS dist "
                 "FROM vec_chunks v JOIN chunks c ON c.vec_rowid = v.rowid "
@@ -914,14 +982,30 @@ class SqliteVecManager:
             where = "source_kind='source' AND source_uri=?"
             params = (value,)
         with self._lock, self._connection() as conn:
-            ids = [
-                r[0]
-                for r in conn.execute(
-                    f"SELECT vec_rowid FROM chunks WHERE {where}", params
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                # Deletes are writes to the derived cache: a stale pre-takeover
+                # manager must not destroy the foreign owner's rebuildable
+                # recall state. Fail closed, same as writes.
+                if not self._owner_matches(conn):
+                    log.warning(
+                        "sqlite_vec_delete_refused_foreign_cache",
+                        path=str(self._path),
+                        scope=scope,
+                    )
+                    conn.rollback()
+                    return
+                ids = [
+                    r[0]
+                    for r in conn.execute(
+                        f"SELECT vec_rowid FROM chunks WHERE {where}", params
+                    )
+                ]
+                conn.executemany(
+                    "DELETE FROM vec_chunks WHERE rowid=?", [(vid,) for vid in ids]
                 )
-            ]
-            conn.executemany(
-                "DELETE FROM vec_chunks WHERE rowid=?", [(vid,) for vid in ids]
-            )
-            conn.execute(f"DELETE FROM chunks WHERE {where}", params)
-            conn.commit()
+                conn.execute(f"DELETE FROM chunks WHERE {where}", params)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise

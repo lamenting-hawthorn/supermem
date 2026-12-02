@@ -554,17 +554,12 @@ async def open_memory_stores(
             assert resolved_db is not None  # non-default path requires explicit db
             vectors_path = resolved_db.parent / f"{resolved_db.name}.vectors.db"
             owner_db = resolved_db
-        # Owner identity is physical (device+inode) once the db file exists:
-        # case-variant spellings on case-insensitive filesystems and hardlink
-        # aliases of one database converge instead of invalidating each
-        # other's cache. sqlite itself cannot serve one WAL database through
-        # concurrent hardlink names safely, so hardlink convergence here is
-        # best-effort identity, not a supported multi-name workload.
-        try:
-            st = owner_db.stat()
-            owner_db = f"{st.st_dev}:{st.st_ino}"  # type: ignore[assignment]
-        except OSError:
-            pass
+        # The vector backend resolves owner identity uniformly (physical
+        # inode token for existing files): case-variant spellings on
+        # case-insensitive filesystems and hardlink spellings of one database
+        # converge instead of invalidating each other's cache. sqlite itself
+        # cannot serve one WAL database through concurrent hardlink names
+        # safely, so multi-name hardlink use remains unsupported.
         vector = create_vector_manager(
             db_path=vectors_path, enabled=vector_enabled, owner_db_path=owner_db
         )

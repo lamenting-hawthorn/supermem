@@ -234,3 +234,148 @@ async def test_empty_vault_file_deletes_stale_vectors(tmp_path: Path) -> None:
     final = _rows(vdb, "SELECT COUNT(*) FROM chunks")
     assert final in ([], [(0,)]), final
     await db.close()
+
+
+# ── Round-4 verifier regression proofs ────────────────────────────────────────
+
+
+def _make_owned(vdb: Path, db: Path) -> SqliteVecManager:
+    return SqliteVecManager(db_path=vdb, owner_db_path=db, enabled=True)
+
+
+@pytest.mark.asyncio
+async def test_stale_manager_deletes_refused_after_takeover(tmp_path: Path) -> None:
+    """A pre-takeover manager must not delete the foreign owner's rows."""
+    vdb = tmp_path / "shared.vectors.db"
+    db_a, db_b = tmp_path / "a.db", tmp_path / "b.db"
+    db_a.touch()
+    db_b.touch()
+
+    vec_a = _make_owned(vdb, db_a)
+    vec_a.init()
+    await vec_a.upsert_chunks(["a row"], obs_id=1, source_kind="observation")
+
+    vec_b = _make_owned(vdb, db_b)
+    vec_b.init()  # takeover: invalidates, restamps
+    await vec_b.upsert_chunks(["b row"], obs_id=7, source_kind="observation")
+    before = _rows(vdb, "SELECT COUNT(*) FROM chunks")[0][0]
+    assert before == 1
+
+    await vec_a.delete_obs(7)  # stale manager delete attempt
+    await vec_a.delete_by_source("anything")
+    assert _rows(vdb, "SELECT COUNT(*) FROM chunks")[0][0] == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_manager_reads_return_empty_after_takeover(tmp_path: Path) -> None:
+    """Foreign-owned caches are unreadable — fail closed to degraded recall."""
+    vdb = tmp_path / "shared.vectors.db"
+    db_a, db_b = tmp_path / "a.db", tmp_path / "b.db"
+    db_a.touch()
+    db_b.touch()
+
+    vec_a = _make_owned(vdb, db_a)
+    vec_a.init()
+    vec_b = _make_owned(vdb, db_b)
+    vec_b.init()
+    await vec_b.upsert_chunks(
+        ["foreign plaintext camera"], obs_id=9, source_kind="observation"
+    )
+
+    hits = await vec_a.search("camera", limit=5)
+    assert hits == [], hits
+    # the legitimate owner still reads fine
+    assert await vec_b.search("camera", limit=5)
+
+
+@pytest.mark.asyncio
+async def test_direct_and_composition_owner_identity_converge(tmp_path: Path) -> None:
+    """Direct construction with the real db path must not invalidate a
+    composition-owned cache for the same physical database."""
+    vdb = tmp_path / "brain.db.vectors.db"
+    db = tmp_path / "brain.db"
+    db.touch()
+
+    composition_style = _make_owned(vdb, db)
+    composition_style.init()
+    await composition_style.upsert_chunks(
+        ["row one"], obs_id=1, source_kind="observation"
+    )
+    rows_before = _rows(vdb, "SELECT COUNT(*) FROM chunks")[0][0]
+
+    direct = SqliteVecManager(db_path=vdb, owner_db_path=db, enabled=True)
+    direct.init()
+    assert _rows(vdb, "SELECT COUNT(*) FROM chunks")[0][0] == rows_before
+
+
+@pytest.mark.asyncio
+async def test_recreated_cache_restamps_version_and_owner(tmp_path: Path) -> None:
+    """Deleting the cache file mid-session must not degrade metadata."""
+    vdb = tmp_path / "v.db"
+    db = tmp_path / "b.db"
+    db.touch()
+    vec = _make_owned(vdb, db)
+    vec.init()
+    await vec.upsert_chunks(["first"], obs_id=1, source_kind="observation")
+
+    vdb.unlink()
+    await vec.upsert_chunks(["second"], obs_id=2, source_kind="observation")
+    meta = dict(_rows(vdb, "SELECT key, value FROM vec_meta"))
+    assert meta.get("vector_schema_version") == "2"
+    assert meta.get("owner_db", "").startswith("inode:")
+
+
+@pytest.mark.asyncio
+async def test_partial_schema_self_heals(tmp_path: Path) -> None:
+    """A cache missing exactly one of chunks/vec_chunks rebuilds both."""
+    vdb = tmp_path / "v.db"
+    db = tmp_path / "b.db"
+    db.touch()
+    vec = _make_owned(vdb, db)
+    vec.init()
+    await vec.upsert_chunks(["row"], obs_id=1, source_kind="observation")
+
+    # simulate the round-4 interleaving artifact: chunks missing, vec_chunks present
+    conn = sqlite3.connect(str(vdb))
+    conn.execute("DROP TABLE chunks")
+    conn.commit()
+    conn.close()
+
+    await vec.upsert_chunks(["healed"], obs_id=2, source_kind="observation")
+    tables = {
+        r[0]
+        for r in _rows(
+            vdb,
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('chunks','vec_chunks')",
+        )
+    }
+    assert tables == {"chunks", "vec_chunks"}, tables
+    rows = _rows(vdb, "SELECT text FROM chunks")
+    assert rows == [("healed",)], rows
+
+
+@pytest.mark.asyncio
+async def test_ownerless_rows_invalidated_when_known_owner_opens(
+    tmp_path: Path,
+) -> None:
+    vdb = tmp_path / "shared.vectors.db"
+    db_a = tmp_path / "a.db"
+    db_a.touch()
+    ownerless = SqliteVecManager(db_path=vdb, enabled=True)
+    ownerless.init()
+    await ownerless.upsert_chunks(["untrusted"], obs_id=7, source_kind="observation")
+    assert _rows(vdb, "SELECT COUNT(*) FROM chunks")[0][0] == 1
+
+    known = _make_owned(vdb, db_a)
+    known.init()
+    assert _rows(vdb, "SELECT COUNT(*) FROM chunks") in ([], [(0,)])
+
+    # but unknown-owner reopen does not spuriously invalidate
+    ownerless2 = SqliteVecManager(db_path=vdb, enabled=True)
+    ownerless2.init()
+    await ownerless2.upsert_chunks(
+        ["trusted-among-unknown"], obs_id=8, source_kind="observation"
+    )
+    ownerless3 = SqliteVecManager(db_path=vdb, enabled=True)
+    ownerless3.init()
+    assert _rows(vdb, "SELECT COUNT(*) FROM chunks")[0][0] == 1
