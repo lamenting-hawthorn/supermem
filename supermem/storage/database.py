@@ -19,6 +19,7 @@ from supermem.capture.relative_dates import (
 )
 from supermem.config import (
     SUPERMEM_DB_PATH,
+    canonicalize_storage_path,
     SUPERMEM_OBS_TTL_DAYS,
     resolve_relative_dates_enabled_from_env,
 )
@@ -166,7 +167,12 @@ class DatabaseManager:
     """
 
     def __init__(self, db_path: Path | None = None):
-        self._path = db_path or SUPERMEM_DB_PATH
+        # Canonicalize at capture time: documented literal-tilde spellings
+        # (SUPERMEM_DB_PATH=~/.supermem/supermem.db) and relative paths freeze
+        # into one absolute target here, so the authoritative database can
+        # never split into cwd-dependent physical files.
+        raw_path = db_path if db_path is not None else SUPERMEM_DB_PATH
+        self._path = canonicalize_storage_path(raw_path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: aiosqlite.Connection | None = None
         self._last_purge: float = 0.0
@@ -1430,6 +1436,38 @@ class DatabaseManager:
         active = {row[0] for row in rows}
         return [obs_id for obs_id in ids if obs_id in active]
 
+    async def list_vectorizable_observation_ids(self) -> list[int]:
+        """Ids of status-active observations owned by the observation vector path.
+
+        ``entity_content`` rows are excluded: their vectors are embeddings of
+        full file content owned by the vault ingestion pipeline (source-kind
+        rows keyed by entity name), and re-embedding their truncated/prefixed
+        observation content would clobber that representation.
+        """
+        assert self._conn is not None
+        async with self._conn.execute(
+            "SELECT id FROM observations "
+            "WHERE status = 'active' AND type <> 'entity_content' "
+            "ORDER BY id"
+        ) as cur:
+            return [r[0] for r in await cur.fetchall()]
+
+    async def get_vectorizable_observations(self, ids: list[int]) -> list[dict]:
+        """Return ``{id, content}`` rows for vector reconciliation batches."""
+        if not ids:
+            return []
+        assert self._conn is not None
+        placeholders = ",".join("?" for _ in ids)
+        async with self._conn.execute(
+            "SELECT id, content FROM observations "
+            f"WHERE id IN ({placeholders}) "
+            "AND status = 'active' AND type <> 'entity_content' "
+            "ORDER BY id",
+            ids,
+        ) as cur:
+            rows = await cur.fetchall()
+        return [{"id": r[0], "content": r[1]} for r in rows]
+
     async def list_active_observations(
         self,
         *,
@@ -2114,13 +2152,19 @@ class DatabaseManager:
             try:
                 await conn.execute("BEGIN")
                 async with conn.execute(
-                    "SELECT session_id FROM observations WHERE id = ?", (obs_id,)
+                    "SELECT session_id, status FROM observations WHERE id = ?",
+                    (obs_id,),
                 ) as cur:
                     row = await cur.fetchone()
                 if not row:
                     await conn.rollback()
                     return False
-                session_id = row[0]
+                session_id, status = row[0], row[1]
+                if status == "retracted":
+                    # Idempotency signal: nothing changed, and crucially no
+                    # duplicate retraction_audit row is written.
+                    await conn.rollback()
+                    return False
                 await conn.execute(
                     "UPDATE observations SET status = 'retracted' WHERE id = ?",
                     (obs_id,),

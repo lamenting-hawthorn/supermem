@@ -101,6 +101,12 @@ class UnavailableVectorManager:
     async def has_any_vectors(self) -> bool:
         return False
 
+    async def has_any_source_vectors(self) -> bool:
+        return False
+
+    async def indexed_observation_ids(self) -> set[int]:
+        return set()
+
     async def delete_by_source(self, source_uri: str) -> None:
         pass
 
@@ -111,14 +117,25 @@ class UnavailableVectorManager:
 # ── Factory ──────────────────────────────────────────────────────────────────
 
 
-def create_vector_manager(backend: str | None = None) -> Any:
+def create_vector_manager(
+    backend: str | None = None,
+    *,
+    db_path: Any = None,
+    enabled: bool | None = None,
+    owner_db_path: Any = None,
+) -> Any:
     """Construct the configured/selected vector manager.
 
     backend "" or None reads SUPERMEM_VECTOR_BACKEND: auto-selection prefers
     the sqlite backend (sqlite-vec importable), falls back to legacy chroma,
     and finally returns an always-unavailable manager. Explicit "sqlite" /
     "chroma" construct that backend directly (each degrades gracefully on its
-    own); "none" forces the unavailable placeholder.
+    own); "none" forces the unavailable placeholder. Composition roots pass a
+    per-database vectors path in ``db_path`` so isolated databases never share
+    vector state; when sqlite-vec is unavailable the auto fallback refuses to
+    silently substitute the deprecated shared-global chroma store for such
+    callers. ``enabled`` is constructor-plumbed into either backend so an
+    explicit disable never triggers provider I/O or embedder downloads.
     """
     selected = vector_backend_from_env() if backend is None else backend.strip().lower()
     if selected == "none":
@@ -128,12 +145,22 @@ def create_vector_manager(backend: str | None = None) -> Any:
         if _import_sqlite_vec() is not None:
             from supermem.storage.vector_sqlite import SqliteVecManager
 
-            return SqliteVecManager()
+            return SqliteVecManager(
+                db_path=db_path, enabled=enabled, owner_db_path=owner_db_path
+            )
         if selected == "sqlite":
             return UnavailableVectorManager(reason="sqlite-vec not installed")
         log.info("vector_backend_fallback", from_="sqlite", to="chroma")
 
     if _import_chromadb() is not None:
+        if db_path is not None and selected != "chroma":
+            # Auto-selection falling back to the deprecated shared-global chroma
+            # store would silently violate the per-database isolation the caller
+            # requested by passing db_path. Degrade honestly instead.
+            return UnavailableVectorManager(
+                reason="sqlite-vec not installed; per-database vector isolation "
+                "requested, which the deprecated chroma fallback cannot honor"
+            )
         warnings.warn(
             "The Chroma vector backend is deprecated; use sqlite-vec (default) instead.",
             DeprecationWarning,
@@ -142,7 +169,7 @@ def create_vector_manager(backend: str | None = None) -> Any:
         log.warning("vector_backend_deprecated", backend="chroma", replacement="sqlite")
         from supermem.storage.vector import ChromaManager
 
-        return ChromaManager()
+        return ChromaManager(db_path=db_path, enabled=enabled)
     if selected == "chroma":
         return UnavailableVectorManager(reason="chromadb not installed")
     return UnavailableVectorManager(reason="no vector backend installed")

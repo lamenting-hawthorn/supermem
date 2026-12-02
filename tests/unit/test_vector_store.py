@@ -331,7 +331,9 @@ async def test_chroma_search_shape_unaffected(
     mgr = ChromaManager(db_path=tmp_path / "chroma")
     await mgr.search("anything")  # unavailable before init → []
     mgr.init()
-    await mgr.upsert_chunks(["hello world"], obs_id=7, source_uri="note.md")
+    await mgr.upsert_chunks(
+        ["hello world"], obs_id=7, source_uri="note.md", source_kind="source"
+    )
     results = await mgr.search("hello", limit=5)
     assert isinstance(results, list)
     for oid, dist in results:

@@ -59,6 +59,7 @@ class FakeVector:
         *,
         obs_id: int | None = None,
         source_uri: str | None = None,
+        source_kind=None,
     ) -> None:
         self.upserts.append((chunks, obs_id))
 

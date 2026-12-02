@@ -363,6 +363,7 @@ class _FakeVector:
         *,
         obs_id: int | None = None,
         source_uri: str | None = None,
+        source_kind=None,
     ) -> None:
         self.upsert_calls.append(
             {"chunks": chunks, "obs_id": obs_id, "source_uri": source_uri}
@@ -480,7 +481,9 @@ class TestSentenceAwareChunking:
             def __init__(self):
                 self.calls = []
 
-            async def upsert_chunks(self, chunks, source_uri=None, obs_id=None):
+            async def upsert_chunks(
+                self, chunks, source_uri=None, obs_id=None, source_kind=None
+            ):
                 self.calls.append((chunks, source_uri, obs_id))
 
         text = (
@@ -532,6 +535,7 @@ class _RecordingVectorStore:
         *,
         obs_id: int | None = None,
         source_uri: str | None = None,
+        source_kind=None,
     ) -> None:
         self.single_calls.append((chunks, obs_id, source_uri))
 
@@ -545,6 +549,12 @@ class _RecordingVectorStore:
 
     async def has_any_vectors(self) -> bool:
         return bool(self.batch_calls or self.single_calls)
+
+    async def has_any_source_vectors(self) -> bool:
+        return await self.has_any_vectors()
+
+    async def indexed_observation_ids(self) -> set[int]:
+        return set()
 
     async def delete_by_source(self, source_uri: str) -> None:
         pass
@@ -569,10 +579,10 @@ async def test_walk_routes_vector_ingestion_through_upsert_many(
     assert len(vector.batch_calls) == 1
     items = vector.batch_calls[0]
     assert len(items) == 2
-    sources = {source for _chunks, _obs, source in items}
+    sources = {source for _chunks, _obs, source, _kind in items}
     assert sources == {"Alpha", "Beta"}
-    assert all(chunks for chunks, _obs, _src in items)
-    assert all(isinstance(obs, int) for _chunks, obs, _src in items)
+    assert all(chunks for chunks, _obs, _src, _k in items)
+    assert all(isinstance(obs, int) for _chunks, obs, _src, _k2 in items)
 
 
 @pytest.mark.asyncio
