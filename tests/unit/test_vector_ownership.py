@@ -379,3 +379,64 @@ async def test_ownerless_rows_invalidated_when_known_owner_opens(
     ownerless3 = SqliteVecManager(db_path=vdb, enabled=True)
     ownerless3.init()
     assert _rows(vdb, "SELECT COUNT(*) FROM chunks")[0][0] == 1
+
+
+@pytest.mark.asyncio
+async def test_read_owner_check_is_atomic_against_mid_search_takeover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-5 TOCTOU proof: a takeover landing between owner check and the
+    KNN query must not leak foreign rows into the search results.
+
+    The injection performs the entire foreign takeover synchronously inside
+    the victim's ``_owner_matches`` call — after the check computed True but
+    before the KNN query executes. Post-fix the check and query are one
+    explicit transaction: the reader's SHARED lock blocks the takeover
+    commit, so the write attempt fails fast and the search can never see
+    foreign rows. Pre-fix the autocommit statements released every lock and
+    the foreign rows were returned.
+    """
+    vdb = tmp_path / "shared.vectors.db"
+    db_a, db_b = tmp_path / "a.db", tmp_path / "b.db"
+    db_a.touch()
+    db_b.touch()
+
+    vec_a = _make_owned(vdb, db_a)
+    vec_a.init()
+    await vec_a.upsert_chunks(["alpha memory"], obs_id=1, source_kind="observation")
+
+    foreign_obs_id = 9
+    original_owner_matches = vec_a._owner_matches
+    injected = {"done": False}
+
+    def injecting_owner_matches(conn):  # type: ignore[no-untyped-def]
+        result = original_owner_matches(conn)
+        if result and not injected["done"]:
+            injected["done"] = True
+            # Foreign takeover on a separate connection, fail-fast locking.
+            import sqlite3 as _s
+
+            other = _s.connect(str(vdb), timeout=1)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("DROP TABLE IF EXISTS vec_chunks")
+                other.execute("DROP TABLE IF EXISTS chunks")
+                other.execute(
+                    "INSERT OR REPLACE INTO vec_meta(key, value) VALUES ('owner_db', 'inode:foreign')"
+                )
+                other.commit()
+                injected["takeover_committed"] = True
+            except _s.OperationalError:
+                injected["takeover_committed"] = False
+                other.rollback()
+            finally:
+                other.close()
+        return result
+
+    monkeypatch.setattr(vec_a, "_owner_matches", injecting_owner_matches)
+    hits = await vec_a.search("alpha memory", limit=5)
+    foreign_ids = [oid for oid, _ in hits if oid == foreign_obs_id]
+    assert foreign_ids == [], (
+        f"foreign rows leaked through read TOCTOU: {hits} "
+        f"(takeover_committed={injected.get('takeover_committed')})"
+    )

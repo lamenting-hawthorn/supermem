@@ -24,6 +24,7 @@ backend's ``hnsw:space=cosine``.
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -83,7 +84,7 @@ def _resolve_owner_identity(owner_db_path: Path | str | None) -> str:
     if owner_db_path is None:
         return "unknown"
     raw = str(owner_db_path)
-    if raw.startswith(_INODE_TOKEN_PREFIX):
+    if re.fullmatch(r"inode:\d+:\d+", raw):
         return raw
     try:
         st = Path(raw).stat()
@@ -356,7 +357,11 @@ class SqliteVecManager:
         """
         if self._ext_path is None:
             raise RuntimeError("init() must succeed before touching vectors.db")
-        conn = sqlite3.connect(str(self._path))
+        # 30s busy timeout: first-open invalidation or a large
+        # reconciliation write in a peer process holds the write lock
+        # briefly; the 5s default degraded concurrent MCP/Worker starts
+        # to no-vector operation for the process lifetime.
+        conn = sqlite3.connect(str(self._path), timeout=30)
         try:
             conn.enable_load_extension(True)
             conn.load_extension(self._ext_path)
@@ -439,6 +444,22 @@ class SqliteVecManager:
             conn.execute("DROP TABLE IF EXISTS vec_chunks")
             conn.execute("DROP TABLE IF EXISTS chunks")
             table_rows = set()
+        if table_rows:
+            # Shape validation: table names alone prove nothing — a corrupted
+            # or downgrade-left cache can carry pre-v2 chunks columns (no
+            # source_kind) while meta falsely claims v2. The cache is derived
+            # and meant to self-heal, so wrong-shape pairs rebuild.
+            chunk_cols = {r[1] for r in conn.execute("PRAGMA table_info(chunks)")}
+            required = {"source_uri", "source_kind", "obs_id", "vec_rowid", "text"}
+            if not required.issubset(chunk_cols):
+                log.warning(
+                    "sqlite_vec_wrong_shape_rebuilt",
+                    path=str(self._path),
+                    missing=sorted(required - chunk_cols),
+                )
+                conn.execute("DROP TABLE IF EXISTS vec_chunks")
+                conn.execute("DROP TABLE IF EXISTS chunks")
+                table_rows = set()
         if table_rows:
             if self._stored_dim is not None and self._stored_dim != dim:
                 raise VectorDimMismatchError(
@@ -834,32 +855,46 @@ class SqliteVecManager:
             # yield up to `limit` rows.
             fetch_k = max(fetch_k * 3, 10)
         with self._lock, self._connection() as conn:
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_chunks'"
-            ).fetchone()
-            if not exists:
-                return []
-            # Reads enforce the same ownership boundary as writes: a stale
-            # pre-takeover manager must not resolve foreign vector rows into
-            # its own database's numeric observation ids — that is the
+            # Reads enforce the same ownership boundary as writes, atomically:
+            # the owner check and the KNN query run inside one explicit
+            # transaction. In rollback-journal mode (this database's mode) the
+            # first SELECT acquires a SHARED lock that blocks any writer's
+            # commit until commit/rollback, so a takeover either committed
+            # before the transaction began (visible to the check) or cannot
+            # land between check and query. Without this the check is a
+            # point-in-time TOCTOU probe and a stale manager can resolve
+            # foreign vector rows into its own numeric observation ids — the
             # cross-database contamination class ownership exists to prevent.
             # Fail closed as degraded (FTS-only) recall.
-            if not self._owner_matches(conn):
-                log.warning(
-                    "sqlite_vec_search_refused_foreign_cache",
-                    path=str(self._path),
-                )
-                return []
-            rows = conn.execute(
-                "SELECT c.obs_id, vec_distance_cosine(v.embedding, ?) AS dist "
-                "FROM vec_chunks v JOIN chunks c ON c.vec_rowid = v.rowid "
-                "WHERE v.embedding MATCH ? AND k = ? ORDER BY dist",
-                (
-                    sqlite_vec.serialize_float32(qvec),
-                    sqlite_vec.serialize_float32(qvec),
-                    fetch_k,
-                ),
-            ).fetchall()
+            conn.execute("BEGIN")
+            try:
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_chunks'"
+                ).fetchone()
+                if not exists:
+                    conn.commit()
+                    return []
+                if not self._owner_matches(conn):
+                    log.warning(
+                        "sqlite_vec_search_refused_foreign_cache",
+                        path=str(self._path),
+                    )
+                    conn.commit()
+                    return []
+                rows = conn.execute(
+                    "SELECT c.obs_id, vec_distance_cosine(v.embedding, ?) AS dist "
+                    "FROM vec_chunks v JOIN chunks c ON c.vec_rowid = v.rowid "
+                    "WHERE v.embedding MATCH ? AND k = ? ORDER BY dist",
+                    (
+                        sqlite_vec.serialize_float32(qvec),
+                        sqlite_vec.serialize_float32(qvec),
+                        fetch_k,
+                    ),
+                ).fetchall()
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
         out: list[tuple[int, float]] = []
         seen: set[int] = set()
         for oid, dist in rows:
@@ -893,6 +928,11 @@ class SqliteVecManager:
             ).fetchone()
             if not exists:
                 return False
+            # Ownership covers introspection too: a foreign cache's contents
+            # are not this database's business — fail closed to empty, which
+            # fails toward rebuild attempts the write path then refuses.
+            if not self._owner_matches(conn):
+                return False
             return conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is not None
 
     async def has_any_source_vectors(self) -> bool:
@@ -911,6 +951,11 @@ class SqliteVecManager:
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'"
             ).fetchone()
             if not exists:
+                return False
+            # Ownership covers introspection too: a foreign cache's contents
+            # are not this database's business — fail closed to empty, which
+            # fails toward rebuild attempts the write path then refuses.
+            if not self._owner_matches(conn):
                 return False
             return (
                 conn.execute(
@@ -939,6 +984,11 @@ class SqliteVecManager:
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'"
             ).fetchone()
             if not exists:
+                return set()
+            # Ownership covers introspection too: a foreign cache's contents
+            # are not this database's business — fail closed to empty, which
+            # fails toward rebuild attempts the write path then refuses.
+            if not self._owner_matches(conn):
                 return set()
             return {
                 r[0]
